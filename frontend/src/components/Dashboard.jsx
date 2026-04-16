@@ -62,7 +62,7 @@ export default function Dashboard() {
   });
   const [isLoading, setIsLoading] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [apiConfigured, setApiConfigured] = useState(true);
+  const [googlePlacesConfigured, setGooglePlacesConfigured] = useState(false);
 
   const fetchJobs = useCallback(async () => {
     try {
@@ -86,7 +86,7 @@ export default function Dashboard() {
     const checkConfig = async () => {
       try {
         const res = await axios.get(`${API}/config`);
-        setApiConfigured(res.data.serpapi_configured);
+        setGooglePlacesConfigured(res.data.google_places_configured);
       } catch (e) {
         console.error(e);
       }
@@ -319,7 +319,7 @@ export default function Dashboard() {
             <Button
               data-testid="start-scrape-btn"
               onClick={startScrape}
-              disabled={isLoading || !apiConfigured}
+              disabled={isLoading}
               className="w-full h-9 font-body text-sm rounded-sm"
             >
               {isLoading ? (
@@ -330,13 +330,15 @@ export default function Dashboard() {
               {isLoading ? "Starting..." : "Start Scrape"}
             </Button>
 
-            {!apiConfigured && (
-              <div className="flex items-start gap-2 p-2 border border-destructive/30 bg-red-50 text-xs text-red-700">
-                <AlertCircle size={14} className="shrink-0 mt-0.5" />
-                <span>
-                  SerpAPI key not configured. Add <code className="font-mono">SERPAPI_KEY</code> to
-                  backend .env
-                </span>
+            {googlePlacesConfigured ? (
+              <div className="flex items-start gap-2 p-2 border border-emerald-200 bg-emerald-50 text-xs text-emerald-700">
+                <Globe size={14} className="shrink-0 mt-0.5" />
+                <span>Google Places API active (turbo mode)</span>
+              </div>
+            ) : (
+              <div className="flex items-start gap-2 p-2 border border-border bg-muted/50 text-xs text-muted-foreground">
+                <Globe size={14} className="shrink-0 mt-0.5" />
+                <span>Using custom Playwright scraper (no API key needed)</span>
               </div>
             )}
           </div>

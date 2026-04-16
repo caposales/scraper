@@ -1,0 +1,314 @@
+import requests
+import sys
+import json
+from datetime import datetime
+
+class LeadHunterAPITester:
+    def __init__(self, base_url="https://local-biz-hunter-1.preview.emergentagent.com/api"):
+        self.base_url = base_url
+        self.tests_run = 0
+        self.tests_passed = 0
+        self.test_results = []
+
+    def run_test(self, name, method, endpoint, expected_status, data=None, params=None):
+        """Run a single API test"""
+        url = f"{self.base_url}/{endpoint}"
+        headers = {'Content-Type': 'application/json'}
+
+        self.tests_run += 1
+        print(f"\n🔍 Testing {name}...")
+        
+        try:
+            if method == 'GET':
+                response = requests.get(url, headers=headers, params=params, timeout=30)
+            elif method == 'POST':
+                response = requests.post(url, json=data, headers=headers, timeout=30)
+            elif method == 'DELETE':
+                response = requests.delete(url, headers=headers, timeout=30)
+
+            success = response.status_code == expected_status
+            if success:
+                self.tests_passed += 1
+                print(f"✅ Passed - Status: {response.status_code}")
+                try:
+                    response_data = response.json() if response.content else {}
+                except:
+                    response_data = {}
+            else:
+                print(f"❌ Failed - Expected {expected_status}, got {response.status_code}")
+                try:
+                    error_data = response.json() if response.content else {}
+                    print(f"   Error: {error_data}")
+                except:
+                    print(f"   Raw response: {response.text[:200]}")
+                response_data = {}
+
+            self.test_results.append({
+                "name": name,
+                "method": method,
+                "endpoint": endpoint,
+                "expected_status": expected_status,
+                "actual_status": response.status_code,
+                "success": success,
+                "response_data": response_data
+            })
+
+            return success, response_data
+
+        except Exception as e:
+            print(f"❌ Failed - Error: {str(e)}")
+            self.test_results.append({
+                "name": name,
+                "method": method,
+                "endpoint": endpoint,
+                "expected_status": expected_status,
+                "actual_status": None,
+                "success": False,
+                "error": str(e)
+            })
+            return False, {}
+
+    def test_config_endpoint(self):
+        """Test /api/config endpoint"""
+        success, response = self.run_test(
+            "Config - Check scraper ready",
+            "GET",
+            "config",
+            200
+        )
+        if success:
+            scraper_ready = response.get('scraper_ready', False)
+            google_places = response.get('google_places_configured', False)
+            print(f"   Scraper ready: {scraper_ready}")
+            print(f"   Google Places configured: {google_places}")
+            return scraper_ready
+        return False
+
+    def test_stats_endpoint(self):
+        """Test /api/scrape/stats endpoint"""
+        success, response = self.run_test(
+            "Stats - Get statistics",
+            "GET",
+            "scrape/stats",
+            200
+        )
+        if success:
+            print(f"   Total jobs: {response.get('total_jobs', 0)}")
+            print(f"   Total leads: {response.get('total_leads', 0)}")
+            print(f"   Total emails: {response.get('total_emails', 0)}")
+            print(f"   Avg lead score: {response.get('avg_lead_score', 0)}")
+        return success
+
+    def test_jobs_list(self):
+        """Test /api/scrape/jobs endpoint"""
+        success, response = self.run_test(
+            "Jobs - List all jobs",
+            "GET",
+            "scrape/jobs",
+            200
+        )
+        if success and isinstance(response, list):
+            print(f"   Found {len(response)} jobs")
+            return response
+        return []
+
+    def test_job_details(self, job_id):
+        """Test /api/scrape/jobs/{id} endpoint"""
+        success, response = self.run_test(
+            f"Job Details - Get job {job_id[:8]}...",
+            "GET",
+            f"scrape/jobs/{job_id}",
+            200
+        )
+        if success:
+            print(f"   Job status: {response.get('status', 'unknown')}")
+            print(f"   Total leads: {response.get('total_leads', 0)}")
+            print(f"   Category: {response.get('category', 'unknown')}")
+            print(f"   Location: {response.get('location', 'unknown')}")
+            leads = response.get('leads', [])
+            print(f"   Leads in response: {len(leads)}")
+        return success, response
+
+    def test_csv_download(self, job_id):
+        """Test /api/scrape/jobs/{id}/csv endpoint"""
+        try:
+            url = f"{self.base_url}/scrape/jobs/{job_id}/csv"
+            print(f"\n🔍 Testing CSV Download for job {job_id[:8]}...")
+            
+            response = requests.get(url, timeout=30)
+            success = response.status_code == 200
+            
+            if success:
+                self.tests_passed += 1
+                print(f"✅ Passed - Status: {response.status_code}")
+                print(f"   Content-Type: {response.headers.get('content-type', 'unknown')}")
+                print(f"   Content-Length: {len(response.content)} bytes")
+                
+                # Check if it's actually CSV content
+                content = response.text[:200]
+                if 'name,address,phone' in content or 'name' in content:
+                    print(f"   CSV preview: {content[:100]}...")
+                else:
+                    print(f"   Warning: Content doesn't look like CSV")
+            else:
+                print(f"❌ Failed - Status: {response.status_code}")
+                print(f"   Error: {response.text[:200]}")
+
+            self.tests_run += 1
+            self.test_results.append({
+                "name": f"CSV Download - Job {job_id[:8]}",
+                "method": "GET",
+                "endpoint": f"scrape/jobs/{job_id}/csv",
+                "expected_status": 200,
+                "actual_status": response.status_code,
+                "success": success
+            })
+            
+            return success
+            
+        except Exception as e:
+            print(f"❌ Failed - Error: {str(e)}")
+            self.tests_run += 1
+            return False
+
+    def test_email_extraction(self, job_id):
+        """Test /api/scrape/jobs/{id}/extract-emails endpoint"""
+        success, response = self.run_test(
+            f"Email Extraction - Start for job {job_id[:8]}...",
+            "POST",
+            f"scrape/jobs/{job_id}/extract-emails",
+            200
+        )
+        return success
+
+    def test_review_analysis(self, job_id):
+        """Test /api/scrape/jobs/{id}/analyze-reviews endpoint"""
+        success, response = self.run_test(
+            f"Review Analysis - Start for job {job_id[:8]}...",
+            "POST",
+            f"scrape/jobs/{job_id}/analyze-reviews",
+            200
+        )
+        return success
+
+    def test_create_scrape_job(self):
+        """Test POST /api/scrape endpoint - create new scrape job"""
+        test_data = {
+            "category": "Test Dentists",
+            "location": "Test City, WA"
+        }
+        
+        success, response = self.run_test(
+            "Create Scrape Job - Test job creation",
+            "POST",
+            "scrape",
+            200,
+            data=test_data
+        )
+        
+        if success:
+            job_id = response.get('id')
+            print(f"   Created job ID: {job_id}")
+            return job_id
+        return None
+
+    def test_delete_job(self, job_id):
+        """Test DELETE /api/scrape/jobs/{id} endpoint"""
+        success, response = self.run_test(
+            f"Delete Job - Remove job {job_id[:8]}...",
+            "DELETE",
+            f"scrape/jobs/{job_id}",
+            200
+        )
+        return success
+
+def main():
+    print("🚀 Starting LeadHunter API Tests")
+    print("=" * 50)
+    
+    tester = LeadHunterAPITester()
+    
+    # Test basic endpoints
+    print("\n📋 Testing Basic Endpoints")
+    print("-" * 30)
+    
+    scraper_ready = tester.test_config_endpoint()
+    if not scraper_ready:
+        print("⚠️  Warning: Scraper not ready according to config")
+    
+    tester.test_stats_endpoint()
+    
+    # Test job management
+    print("\n📊 Testing Job Management")
+    print("-" * 30)
+    
+    jobs = tester.test_jobs_list()
+    
+    # Find existing completed job or use the known job ID
+    existing_job_id = "b870a32d-225b-477e-b52b-288a2abc84db"  # Known completed job
+    completed_job = None
+    
+    # Check if the known job exists in the list
+    for job in jobs:
+        if job.get('id') == existing_job_id:
+            completed_job = job
+            break
+        elif job.get('status') == 'completed' and job.get('total_leads', 0) > 0:
+            completed_job = job
+            existing_job_id = job.get('id')
+            break
+    
+    if completed_job:
+        print(f"\n🎯 Testing with existing completed job: {existing_job_id}")
+        
+        # Test job details
+        success, job_data = tester.test_job_details(existing_job_id)
+        
+        if success:
+            # Test CSV download
+            tester.test_csv_download(existing_job_id)
+            
+            # Test email extraction (should work on completed job)
+            tester.test_email_extraction(existing_job_id)
+            
+            # Test review analysis (should work on completed job)
+            tester.test_review_analysis(existing_job_id)
+    else:
+        print("⚠️  No completed jobs found to test advanced features")
+    
+    # Test job creation (but don't actually run the scrape)
+    print("\n🆕 Testing Job Creation")
+    print("-" * 30)
+    
+    new_job_id = tester.test_create_scrape_job()
+    
+    if new_job_id:
+        # Test job details for new job
+        tester.test_job_details(new_job_id)
+        
+        # Clean up - delete the test job
+        print("\n🧹 Cleaning up test job")
+        tester.test_delete_job(new_job_id)
+    
+    # Print final results
+    print("\n" + "=" * 50)
+    print(f"📊 Test Results: {tester.tests_passed}/{tester.tests_run} passed")
+    
+    if tester.tests_passed == tester.tests_run:
+        print("🎉 All tests passed!")
+        return 0
+    else:
+        print("❌ Some tests failed")
+        
+        # Print failed tests
+        failed_tests = [t for t in tester.test_results if not t.get('success', False)]
+        if failed_tests:
+            print("\n❌ Failed Tests:")
+            for test in failed_tests:
+                error_msg = test.get('error', f'Status {test.get("actual_status", "unknown")}')
+                print(f"   - {test['name']}: {error_msg}")
+        
+        return 1
+
+if __name__ == "__main__":
+    sys.exit(main())

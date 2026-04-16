@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from dotenv import load_dotenv
 from pathlib import Path
 from bs4 import BeautifulSoup
+from urllib.parse import quote
+from playwright.async_api import async_playwright
 import os
 import uuid
 import logging
@@ -24,13 +26,24 @@ mongo_url = os.environ['MONGO_URL']
 motor_client = AsyncIOMotorClient(mongo_url)
 db = motor_client[os.environ['DB_NAME']]
 
-SERPAPI_KEY = os.environ.get('SERPAPI_KEY', '')
+GOOGLE_PLACES_KEY = os.environ.get('GOOGLE_PLACES_KEY', '')
 
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+BROWSER_ARGS = [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--disable-software-rasterizer',
+    '--disable-extensions',
+]
+
+USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 
 
 # --- Models ---
@@ -187,7 +200,7 @@ def analyze_review_text(reviews_list):
 
     for review in reviews_list:
         rating = review.get("rating", 5)
-        text = (review.get("snippet") or review.get("description") or review.get("text") or "").lower()
+        text = (review.get("snippet") or review.get("text") or "").lower()
 
         if not text or rating > 3:
             continue
@@ -231,66 +244,289 @@ def analyze_review_text(reviews_list):
     }
 
 
-# --- SerpAPI: Scrape Google Maps ---
+# ========================================================
+# PLAYWRIGHT GOOGLE MAPS SCRAPER (Custom, no API keys)
+# ========================================================
+
+async def dismiss_consent(page):
+    """Dismiss Google consent/cookie dialogs."""
+    selectors = [
+        'button:has-text("Accept all")',
+        'button:has-text("Reject all")',
+        'button:has-text("I agree")',
+        'form[action*="consent"] button',
+    ]
+    for sel in selectors:
+        try:
+            btn = page.locator(sel).first
+            if await btn.is_visible(timeout=2000):
+                await btn.click()
+                await page.wait_for_timeout(1000)
+                return
+        except Exception:
+            continue
+
+
+async def scroll_feed(page, max_scrolls=8):
+    """Scroll the results feed to load more listings."""
+    for i in range(max_scrolls):
+        try:
+            scrolled = await page.evaluate('''
+                () => {
+                    const feed = document.querySelector('[role="feed"]');
+                    if (!feed) return false;
+                    feed.scrollBy(0, 3000);
+                    return true;
+                }
+            ''')
+            if not scrolled:
+                break
+            await page.wait_for_timeout(1500)
+        except Exception:
+            break
+
+
+async def extract_feed_listings(page):
+    """Extract listing names and URLs from the Google Maps feed."""
+    return await page.evaluate('''
+        () => {
+            const feed = document.querySelector('[role="feed"]');
+            if (!feed) return [];
+            const anchors = feed.querySelectorAll('a[href*="/maps/place/"]');
+            const seen = new Set();
+            const results = [];
+            for (const a of anchors) {
+                const href = a.href;
+                if (seen.has(href)) continue;
+                seen.add(href);
+                results.push({
+                    name: a.getAttribute('aria-label') || '',
+                    href: href,
+                });
+            }
+            return results;
+        }
+    ''')
+
+
+async def extract_place_details(page):
+    """Extract business details from a Google Maps place page."""
+    return await page.evaluate('''
+        () => {
+            const r = { name: '', address: '', phone: '', website: '', rating: null, review_count: null };
+
+            // Name
+            const h1 = document.querySelector('h1');
+            r.name = h1 ? h1.textContent.trim() : '';
+
+            // Rating
+            const imgs = document.querySelectorAll('[role="img"]');
+            for (const img of imgs) {
+                const label = img.getAttribute('aria-label') || '';
+                const m = label.match(/([\\.\\d]+)\\s*star/i);
+                if (m) { r.rating = parseFloat(m[1]); break; }
+            }
+
+            // Review count
+            const btns = document.querySelectorAll('button');
+            for (const btn of btns) {
+                const txt = btn.textContent || '';
+                const m = txt.match(/([\\d,]+)\\s*review/i);
+                if (m) { r.review_count = parseInt(m[1].replace(/,/g, '')); break; }
+            }
+
+            // Address
+            const addrBtn = document.querySelector('button[data-item-id="address"]');
+            if (addrBtn) {
+                r.address = (addrBtn.getAttribute('aria-label') || '').replace(/^Address:\\s*/i, '');
+            }
+
+            // Phone
+            const phoneBtn = document.querySelector('button[data-item-id*="phone"]');
+            if (phoneBtn) {
+                r.phone = (phoneBtn.getAttribute('aria-label') || '').replace(/^Phone:\\s*/i, '');
+            }
+
+            // Website
+            const webLink = document.querySelector('a[data-item-id="authority"]');
+            if (webLink) {
+                r.website = webLink.href || '';
+            }
+
+            return r;
+        }
+    ''')
+
+
+async def extract_reviews_from_page(page):
+    """Extract reviews from a Google Maps place page."""
+    # Click Reviews tab
+    try:
+        tabs = await page.locator('button[role="tab"]').all()
+        for tab in tabs:
+            text = await tab.text_content()
+            if text and 'review' in text.lower():
+                await tab.click()
+                await page.wait_for_timeout(2000)
+                break
+    except Exception:
+        pass
+
+    # Scroll reviews feed
+    for _ in range(3):
+        await page.evaluate('''
+            () => {
+                const panels = document.querySelectorAll('.m6QErb.DxyBCb, [role="feed"]');
+                for (const p of panels) { p.scrollBy(0, 2000); }
+            }
+        ''')
+        await page.wait_for_timeout(1000)
+
+    # Expand truncated reviews
+    try:
+        await page.evaluate('''
+            () => {
+                const btns = document.querySelectorAll('button[aria-label="See more"], button.w8nwRe');
+                btns.forEach(b => b.click());
+            }
+        ''')
+        await page.wait_for_timeout(500)
+    except Exception:
+        pass
+
+    # Extract review data
+    return await page.evaluate('''
+        () => {
+            const reviews = [];
+            const els = document.querySelectorAll('[data-review-id]');
+            for (const el of Array.from(els).slice(0, 25)) {
+                let rating = 5;
+                const imgEl = el.querySelector('[role="img"]');
+                if (imgEl) {
+                    const label = imgEl.getAttribute('aria-label') || '';
+                    const m = label.match(/(\\d)/);
+                    if (m) rating = parseInt(m[1]);
+                }
+
+                let text = '';
+                const textEl = el.querySelector('.wiI7pd, .MyEned, [class*="review-full-text"]');
+                if (textEl) text = textEl.textContent.trim();
+
+                if (text) reviews.push({ rating, text });
+            }
+            return reviews;
+        }
+    ''')
+
+
+# --- Main Scrape Job ---
 async def run_scrape_job(job_id: str, category: str, location: str):
     try:
         await db.scrape_jobs.update_one(
             {"id": job_id},
-            {"$set": {"status": "scraping", "progress": 10}}
+            {"$set": {"status": "scraping", "progress": 5}}
         )
 
         query = f"{category} in {location}"
-        all_results = []
+        search_url = f"https://www.google.com/maps/search/{quote(query)}"
 
-        async with httpx.AsyncClient(timeout=30.0) as http:
-            for page in range(3):
-                params = {
-                    "engine": "google_maps",
-                    "q": query,
-                    "api_key": SERPAPI_KEY,
-                    "type": "search",
-                }
-                if page > 0:
-                    params["start"] = page * 20
+        results = []
 
-                resp = await http.get("https://serpapi.com/search.json", params=params)
-                data = resp.json()
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=BROWSER_ARGS)
+            context = await browser.new_context(
+                user_agent=USER_AGENT,
+                viewport={'width': 1920, 'height': 1080},
+                locale='en-US',
+            )
+            page = await context.new_page()
+            page.set_default_timeout(15000)
 
-                if "error" in data:
-                    if page == 0:
-                        raise Exception(data["error"])
-                    break
+            logger.info(f"Navigating to Google Maps: {search_url}")
+            await page.goto(search_url, wait_until='domcontentloaded')
+            await page.wait_for_timeout(3000)
 
-                results = data.get("local_results", [])
-                if not results:
-                    break
-                all_results.extend(results)
+            # Dismiss consent
+            await dismiss_consent(page)
+
+            await db.scrape_jobs.update_one(
+                {"id": job_id}, {"$set": {"progress": 10}}
+            )
+
+            # Wait for feed
+            try:
+                await page.wait_for_selector('[role="feed"]', timeout=15000)
+            except Exception:
+                logger.warning("Feed not found, checking for results...")
+                # Check if Google shows no results or a single place
+                h1 = await page.query_selector('h1')
+                if h1:
+                    # Might be a single place page - extract it
+                    details = await extract_place_details(page)
+                    if details.get('name'):
+                        results.append(details)
+
+            if not results:
+                # Scroll to load more results
+                await scroll_feed(page, max_scrolls=8)
 
                 await db.scrape_jobs.update_one(
-                    {"id": job_id},
-                    {"$set": {"progress": min(30 + page * 20, 80)}}
+                    {"id": job_id}, {"$set": {"progress": 25}}
                 )
-                await asyncio.sleep(1)
 
+                # Extract feed listings
+                listings = await extract_feed_listings(page)
+                logger.info(f"Found {len(listings)} listings in feed")
+
+                total = len(listings)
+
+                # Visit each listing for full details
+                for idx, listing in enumerate(listings):
+                    try:
+                        await page.goto(listing['href'], wait_until='domcontentloaded')
+                        await page.wait_for_timeout(2000)
+                        details = await extract_place_details(page)
+
+                        results.append({
+                            'name': details.get('name') or listing.get('name', 'Unknown'),
+                            'address': details.get('address', ''),
+                            'phone': details.get('phone', ''),
+                            'website': details.get('website', ''),
+                            'rating': details.get('rating'),
+                            'review_count': details.get('review_count'),
+                            'place_url': listing['href'],
+                        })
+                    except Exception as e:
+                        logger.warning(f"Failed listing {idx}: {e}")
+                        # Still add basic data from feed
+                        results.append({
+                            'name': listing.get('name', 'Unknown'),
+                            'address': '', 'phone': '', 'website': '',
+                            'rating': None, 'review_count': None,
+                            'place_url': listing.get('href', ''),
+                        })
+
+                    progress = 25 + int((idx + 1) / max(total, 1) * 70)
+                    await db.scrape_jobs.update_one(
+                        {"id": job_id}, {"$set": {"progress": min(progress, 95)}}
+                    )
+
+            await browser.close()
+
+        # Save leads to DB
         leads = []
-        for result in all_results:
-            lead_data = {
-                "name": result.get("title", "Unknown"),
-                "address": result.get("address", ""),
-                "phone": result.get("phone", ""),
-                "website": result.get("website", ""),
-                "rating": result.get("rating"),
-                "review_count": result.get("reviews"),
-                "place_id": result.get("place_id", ""),
-                "data_id": result.get("data_id", ""),
-            }
-
-            score, reasons = calculate_lead_score(lead_data)
-
+        for result in results:
+            score, reasons = calculate_lead_score(result)
             leads.append({
                 "id": str(uuid.uuid4()),
                 "job_id": job_id,
-                **lead_data,
+                "name": result['name'],
+                "address": result.get('address', ''),
+                "phone": result.get('phone', ''),
+                "website": result.get('website', ''),
+                "rating": result.get('rating'),
+                "review_count": result.get('review_count'),
+                "place_url": result.get('place_url', ''),
                 "email": None,
                 "email_status": "pending",
                 "lead_score": score,
@@ -305,7 +541,7 @@ async def run_scrape_job(job_id: str, category: str, location: str):
             {"id": job_id},
             {"$set": {"status": "completed", "total_leads": len(leads), "progress": 100}}
         )
-        logger.info(f"Job {job_id} done: {len(leads)} leads")
+        logger.info(f"Scrape job {job_id} done: {len(leads)} leads")
 
     except Exception as e:
         logger.error(f"Scrape job {job_id} failed: {e}")
@@ -315,7 +551,104 @@ async def run_scrape_job(job_id: str, category: str, location: str):
         )
 
 
-# --- Email Extraction ---
+# ========================================================
+# GOOGLE PLACES API (Optional turbo mode)
+# ========================================================
+
+async def run_scrape_job_places_api(job_id: str, category: str, location: str):
+    """Use Google Places API Text Search as an alternative scraper."""
+    try:
+        await db.scrape_jobs.update_one(
+            {"id": job_id},
+            {"$set": {"status": "scraping", "progress": 20}}
+        )
+
+        url = "https://places.googleapis.com/v1/places:searchText"
+        headers = {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": GOOGLE_PLACES_KEY,
+            "X-Goog-FieldMask": "places.displayName,places.formattedAddress,places.nationalPhoneNumber,places.websiteUri,places.rating,places.userRatingCount,places.id,places.reviews",
+        }
+        body = {
+            "textQuery": f"{category} in {location}",
+            "maxResultCount": 20,
+        }
+
+        all_places = []
+        async with httpx.AsyncClient(timeout=20.0) as http:
+            resp = await http.post(url, json=body, headers=headers)
+            data = resp.json()
+            if "error" in data:
+                raise Exception(data["error"].get("message", str(data["error"])))
+            all_places = data.get("places", [])
+
+        await db.scrape_jobs.update_one(
+            {"id": job_id}, {"$set": {"progress": 70}}
+        )
+
+        leads = []
+        for place in all_places:
+            lead_data = {
+                "name": place.get("displayName", {}).get("text", ""),
+                "address": place.get("formattedAddress", ""),
+                "phone": place.get("nationalPhoneNumber", ""),
+                "website": place.get("websiteUri", ""),
+                "rating": place.get("rating"),
+                "review_count": place.get("userRatingCount"),
+            }
+            score, reasons = calculate_lead_score(lead_data)
+
+            # Also analyze reviews if present
+            review_analysis = None
+            api_reviews = place.get("reviews", [])
+            if api_reviews:
+                formatted = [{"rating": r.get("rating", 5), "text": r.get("text", {}).get("text", "")} for r in api_reviews]
+                insights = analyze_review_text(formatted)
+                if insights["pain_points"]:
+                    pain_bonus = min(len(insights["pain_points"]) * 5, 25)
+                    score = min(score + pain_bonus, 100)
+                    reasons.append(f"{len(insights['pain_points'])} review pain points")
+                review_analysis = {
+                    "status": "completed",
+                    "total_reviews": len(api_reviews),
+                    "negative_count": insights["negative_count"],
+                    "pain_points": insights["pain_points"],
+                    "service_opportunities": insights["service_opportunities"],
+                }
+
+            leads.append({
+                "id": str(uuid.uuid4()),
+                "job_id": job_id,
+                **lead_data,
+                "place_url": "",
+                "email": None,
+                "email_status": "pending",
+                "lead_score": score,
+                "score_reasons": reasons,
+                "review_analysis": review_analysis,
+            })
+
+        if leads:
+            await db.leads.insert_many(leads)
+
+        await db.scrape_jobs.update_one(
+            {"id": job_id},
+            {"$set": {"status": "completed", "total_leads": len(leads), "progress": 100}}
+        )
+        logger.info(f"Places API job {job_id} done: {len(leads)} leads")
+
+    except Exception as e:
+        logger.error(f"Places API job {job_id} failed: {e}")
+        await db.scrape_jobs.update_one(
+            {"id": job_id},
+            {"$set": {"status": "error", "error_message": str(e), "progress": 0}}
+        )
+
+
+# ========================================================
+# EMAIL EXTRACTION
+# ========================================================
+
 EMAIL_PATTERN = re.compile(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}')
 EXCLUDED_DOMAINS = [
     'example.com', 'wixpress.com', 'sentry.io', 'wordpress.com',
@@ -330,25 +663,16 @@ async def crawl_website_for_email(url: str) -> Optional[str]:
     if not url.startswith('http'):
         url = 'http://' + url
 
-    pages = [
-        url,
-        url.rstrip('/') + '/contact',
-        url.rstrip('/') + '/contact-us',
-        url.rstrip('/') + '/about',
-        url.rstrip('/') + '/about-us',
-    ]
+    pages = [url, url.rstrip('/') + '/contact', url.rstrip('/') + '/contact-us',
+             url.rstrip('/') + '/about', url.rstrip('/') + '/about-us']
 
     found_emails = set()
-
     async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, verify=False) as http:
         for page_url in pages:
             try:
-                resp = await http.get(page_url, headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-                })
+                resp = await http.get(page_url, headers={"User-Agent": USER_AGENT})
                 if resp.status_code != 200:
                     continue
-
                 soup = BeautifulSoup(resp.text, 'html.parser')
                 for tag in soup(["script", "style", "noscript"]):
                     tag.decompose()
@@ -379,190 +703,122 @@ async def crawl_website_for_email(url: str) -> Optional[str]:
 async def run_email_extraction(job_id: str):
     try:
         await db.scrape_jobs.update_one(
-            {"id": job_id},
-            {"$set": {"status": "extracting_emails", "progress": 0}}
+            {"id": job_id}, {"$set": {"status": "extracting_emails", "progress": 0}}
         )
-
-        leads = await db.leads.find(
-            {"job_id": job_id},
-            {"_id": 0, "id": 1, "website": 1}
-        ).to_list(None)
-
+        leads = await db.leads.find({"job_id": job_id}, {"_id": 0, "id": 1, "website": 1}).to_list(None)
         total = len(leads)
         emails_found = 0
 
         for idx, lead in enumerate(leads):
             website = lead.get("website")
             if not website:
-                await db.leads.update_one(
-                    {"id": lead["id"]},
-                    {"$set": {"email_status": "no_website"}}
-                )
+                await db.leads.update_one({"id": lead["id"]}, {"$set": {"email_status": "no_website"}})
             else:
                 try:
                     email = await crawl_website_for_email(website)
                     if email:
-                        await db.leads.update_one(
-                            {"id": lead["id"]},
-                            {"$set": {"email": email, "email_status": "found"}}
-                        )
+                        await db.leads.update_one({"id": lead["id"]}, {"$set": {"email": email, "email_status": "found"}})
                         emails_found += 1
                     else:
-                        await db.leads.update_one(
-                            {"id": lead["id"]},
-                            {"$set": {"email_status": "not_found"}}
-                        )
+                        await db.leads.update_one({"id": lead["id"]}, {"$set": {"email_status": "not_found"}})
                 except Exception:
-                    await db.leads.update_one(
-                        {"id": lead["id"]},
-                        {"$set": {"email_status": "error"}}
-                    )
+                    await db.leads.update_one({"id": lead["id"]}, {"$set": {"email_status": "error"}})
 
             progress = int(((idx + 1) / max(total, 1)) * 100)
-            await db.scrape_jobs.update_one(
-                {"id": job_id},
-                {"$set": {"progress": progress, "emails_found": emails_found}}
-            )
+            await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"progress": progress, "emails_found": emails_found}})
 
         await db.scrape_jobs.update_one(
-            {"id": job_id},
-            {"$set": {"status": "completed", "progress": 100, "emails_found": emails_found}}
+            {"id": job_id}, {"$set": {"status": "completed", "progress": 100, "emails_found": emails_found}}
         )
-        logger.info(f"Email extraction for {job_id}: {emails_found} found")
-
+        logger.info(f"Email extraction {job_id}: {emails_found} found")
     except Exception as e:
         logger.error(f"Email extraction {job_id} failed: {e}")
-        await db.scrape_jobs.update_one(
-            {"id": job_id},
-            {"$set": {"status": "error", "error_message": str(e)}}
-        )
+        await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"status": "error", "error_message": str(e)}})
 
 
-# --- Review Analysis ---
-async def fetch_reviews_from_serpapi(place_id: str, data_id: str):
-    """Fetch reviews from SerpAPI Google Maps Reviews endpoint."""
-    reviews = []
-
-    async with httpx.AsyncClient(timeout=15.0) as http:
-        # Try google_maps_reviews engine with data_id
-        if data_id:
-            try:
-                params = {
-                    "engine": "google_maps_reviews",
-                    "data_id": data_id,
-                    "api_key": SERPAPI_KEY,
-                }
-                resp = await http.get("https://serpapi.com/search.json", params=params)
-                data = resp.json()
-                if "error" not in data:
-                    reviews = data.get("reviews", [])
-                    if reviews:
-                        return reviews
-            except Exception:
-                pass
-
-        # Fallback: place details
-        if place_id:
-            try:
-                params = {
-                    "engine": "google_maps",
-                    "place_id": place_id,
-                    "type": "place",
-                    "api_key": SERPAPI_KEY,
-                }
-                resp = await http.get("https://serpapi.com/search.json", params=params)
-                data = resp.json()
-                if "error" not in data:
-                    place = data.get("place_results", {})
-                    user_reviews = place.get("user_reviews", {})
-                    reviews = user_reviews.get("most_relevant", [])
-            except Exception:
-                pass
-
-    return reviews
-
+# ========================================================
+# REVIEW ANALYSIS (Playwright-based)
+# ========================================================
 
 async def run_review_analysis(job_id: str):
-    """Analyze reviews for all leads in a job to find pain points."""
+    """Visit each lead's Google Maps page and extract reviews for pain point analysis."""
     try:
         await db.scrape_jobs.update_one(
-            {"id": job_id},
-            {"$set": {"status": "analyzing_reviews", "progress": 0}}
+            {"id": job_id}, {"$set": {"status": "analyzing_reviews", "progress": 0}}
         )
-
         leads = await db.leads.find(
             {"job_id": job_id},
-            {"_id": 0, "id": 1, "place_id": 1, "data_id": 1, "lead_score": 1, "score_reasons": 1}
+            {"_id": 0, "id": 1, "place_url": 1, "name": 1, "lead_score": 1, "score_reasons": 1}
         ).to_list(None)
 
         total = len(leads)
 
-        for idx, lead in enumerate(leads):
-            place_id = lead.get("place_id", "")
-            data_id = lead.get("data_id", "")
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=BROWSER_ARGS)
+            context = await browser.new_context(user_agent=USER_AGENT, viewport={'width': 1920, 'height': 1080}, locale='en-US')
+            page = await context.new_page()
+            page.set_default_timeout(12000)
 
-            if not place_id and not data_id:
-                await db.leads.update_one(
-                    {"id": lead["id"]},
-                    {"$set": {"review_analysis": {"status": "no_id", "service_opportunities": []}}}
-                )
-            else:
-                try:
-                    reviews = await fetch_reviews_from_serpapi(place_id, data_id)
-                    insights = analyze_review_text(reviews)
-
+            for idx, lead in enumerate(leads):
+                place_url = lead.get("place_url", "")
+                if not place_url:
                     await db.leads.update_one(
                         {"id": lead["id"]},
-                        {"$set": {"review_analysis": {
-                            "status": "completed",
-                            "total_reviews": len(reviews),
-                            "negative_count": insights["negative_count"],
-                            "pain_points": insights["pain_points"],
-                            "service_opportunities": insights["service_opportunities"],
-                        }}}
+                        {"$set": {"review_analysis": {"status": "no_url", "service_opportunities": []}}}
                     )
+                else:
+                    try:
+                        await page.goto(place_url, wait_until='domcontentloaded')
+                        await page.wait_for_timeout(2500)
+                        await dismiss_consent(page)
 
-                    # Boost lead score based on pain points found
-                    pain_bonus = min(len(insights["pain_points"]) * 5, 25)
-                    if pain_bonus > 0:
-                        current_score = lead.get("lead_score", 0)
-                        current_reasons = lead.get("score_reasons", [])
-                        new_score = min(current_score + pain_bonus, 100)
-                        new_reasons = current_reasons + [f"{len(insights['pain_points'])} review pain points"]
+                        reviews = await extract_reviews_from_page(page)
+                        formatted = [{"rating": r["rating"], "snippet": r["text"]} for r in reviews]
+                        insights = analyze_review_text(formatted)
+
                         await db.leads.update_one(
                             {"id": lead["id"]},
-                            {"$set": {"lead_score": new_score, "score_reasons": new_reasons}}
+                            {"$set": {"review_analysis": {
+                                "status": "completed",
+                                "total_reviews": len(reviews),
+                                "negative_count": insights["negative_count"],
+                                "pain_points": insights["pain_points"],
+                                "service_opportunities": insights["service_opportunities"],
+                            }}}
                         )
 
-                except Exception as e:
-                    logger.warning(f"Review analysis for lead {lead['id']}: {e}")
-                    await db.leads.update_one(
-                        {"id": lead["id"]},
-                        {"$set": {"review_analysis": {"status": "error", "service_opportunities": []}}}
-                    )
+                        # Boost lead score
+                        pain_bonus = min(len(insights["pain_points"]) * 5, 25)
+                        if pain_bonus > 0:
+                            new_score = min(lead.get("lead_score", 0) + pain_bonus, 100)
+                            new_reasons = lead.get("score_reasons", []) + [f"{len(insights['pain_points'])} review pain points"]
+                            await db.leads.update_one(
+                                {"id": lead["id"]},
+                                {"$set": {"lead_score": new_score, "score_reasons": new_reasons}}
+                            )
 
-            progress = int(((idx + 1) / max(total, 1)) * 100)
-            await db.scrape_jobs.update_one(
-                {"id": job_id},
-                {"$set": {"progress": progress}}
-            )
-            await asyncio.sleep(1.5)
+                    except Exception as e:
+                        logger.warning(f"Review analysis lead {lead['id']}: {e}")
+                        await db.leads.update_one(
+                            {"id": lead["id"]},
+                            {"$set": {"review_analysis": {"status": "error", "service_opportunities": []}}}
+                        )
 
-        await db.scrape_jobs.update_one(
-            {"id": job_id},
-            {"$set": {"status": "completed", "progress": 100}}
-        )
-        logger.info(f"Review analysis for {job_id} done")
+                progress = int(((idx + 1) / max(total, 1)) * 100)
+                await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"progress": progress}})
 
+            await browser.close()
+
+        await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"status": "completed", "progress": 100}})
+        logger.info(f"Review analysis {job_id} done")
     except Exception as e:
         logger.error(f"Review analysis {job_id} failed: {e}")
-        await db.scrape_jobs.update_one(
-            {"id": job_id},
-            {"$set": {"status": "error", "error_message": str(e)}}
-        )
+        await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"status": "error", "error_message": str(e)}})
 
 
-# ===== API ROUTES =====
+# ========================================================
+# API ROUTES
+# ========================================================
 
 @api_router.get("/")
 async def root():
@@ -571,14 +827,14 @@ async def root():
 
 @api_router.get("/config")
 async def get_config():
-    return {"serpapi_configured": bool(SERPAPI_KEY)}
+    return {
+        "scraper_ready": True,
+        "google_places_configured": bool(GOOGLE_PLACES_KEY),
+    }
 
 
 @api_router.post("/scrape")
 async def start_scrape(req: ScrapeRequest, background_tasks: BackgroundTasks):
-    if not SERPAPI_KEY:
-        raise HTTPException(status_code=400, detail="SerpAPI key not configured. Add SERPAPI_KEY to backend .env file.")
-
     job_id = str(uuid.uuid4())
     job = {
         "id": job_id,
@@ -594,14 +850,18 @@ async def start_scrape(req: ScrapeRequest, background_tasks: BackgroundTasks):
     await db.scrape_jobs.insert_one(job)
     job.pop("_id", None)
 
-    background_tasks.add_task(run_scrape_job, job_id, req.category, req.location)
+    # Use Google Places API if key is available, otherwise Playwright
+    if GOOGLE_PLACES_KEY:
+        background_tasks.add_task(run_scrape_job_places_api, job_id, req.category, req.location)
+    else:
+        background_tasks.add_task(run_scrape_job, job_id, req.category, req.location)
+
     return job
 
 
 @api_router.get("/scrape/jobs")
 async def get_jobs():
-    jobs = await db.scrape_jobs.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
-    return jobs
+    return await db.scrape_jobs.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
 
 
 @api_router.get("/scrape/jobs/{job_id}")
@@ -634,8 +894,6 @@ async def start_email_extraction(job_id: str, background_tasks: BackgroundTasks)
 
 @api_router.post("/scrape/jobs/{job_id}/analyze-reviews")
 async def start_review_analysis(job_id: str, background_tasks: BackgroundTasks):
-    if not SERPAPI_KEY:
-        raise HTTPException(status_code=400, detail="SerpAPI key required for review analysis")
     job = await db.scrape_jobs.find_one({"id": job_id}, {"_id": 0})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -665,7 +923,6 @@ async def download_csv(job_id: str):
     for lead in leads:
         review = lead.get("review_analysis") or {}
         opportunities = review.get("service_opportunities", [])
-
         writer.writerow({
             "name": lead.get("name", ""),
             "address": lead.get("address", ""),
