@@ -1,0 +1,102 @@
+{
+  "theme": "light",
+  "archetype": "Archetype 4 (Swiss & High-Contrast)",
+  "design_philosophy": "Authority, Clarity, Truth. A data-heavy 'Control Room' dashboard prioritizing F-pattern scanning, dense tables, and functional typography over decorative elements.",
+  "colors": {
+    "description": "Monochrome base with International Klein Blue for actions and pure semantic colors for lead scoring.",
+    "tailwind_vars": {
+      "--background": "0 0% 98%",
+      "--foreground": "222.2 84% 4.9%",
+      "--card": "0 0% 98%",
+      "--card-foreground": "222.2 84% 4.9%",
+      "--popover": "0 0% 100%",
+      "--popover-foreground": "222.2 84% 4.9%",
+      "--primary": "223 100% 33%",
+      "--primary-foreground": "210 40% 98%",
+      "--secondary": "210 40% 92%",
+      "--secondary-foreground": "222.2 47.4% 11.2%",
+      "--muted": "210 40% 92%",
+      "--muted-foreground": "215.4 16.3% 46.9%",
+      "--accent": "210 40% 92%",
+      "--accent-foreground": "222.2 47.4% 11.2%",
+      "--destructive": "0 84.2% 60.2%",
+      "--destructive-foreground": "210 40% 98%",
+      "--border": "214.3 31.8% 85%",
+      "--input": "214.3 31.8% 85%",
+      "--ring": "223 100% 33%",
+      "--radius": "0.125rem"
+    },
+    "lead_scoring": {
+      "high": "text-emerald-700 bg-emerald-50 border-emerald-200",
+      "medium": "text-amber-700 bg-amber-50 border-amber-200",
+      "low": "text-red-700 bg-red-50 border-red-200"
+    }
+  },
+  "typography": {
+    "headings": {
+      "family": "Cabinet Grotesk, sans-serif",
+      "weights": ["600", "800"],
+      "usage": "Page titles, widget headers (text-xl to text-3xl), tracking-tight"
+    },
+    "body": {
+      "family": "IBM Plex Sans, sans-serif",
+      "weights": ["400", "500"],
+      "usage": "UI elements, labels, table data (text-sm, text-base)"
+    },
+    "mono": {
+      "family": "JetBrains Mono, monospace",
+      "weights": ["500", "600"],
+      "usage": "Data metrics, lead scores, table numbers, badges, scraping logs"
+    }
+  },
+  "layout": {
+    "pattern": "F-Pattern Prioritization & Collapsible Sidebar",
+    "structure": {
+      "sidebar": "Left side, 320px width, sticky height 100vh, contains the Search Form (Category, Location) and Filter controls. Uses 'Grid Borders' look.",
+      "main_content": "Right side, flex-1, F-pattern layout. Top section for KPI Summary Widgets, bottom section for Data Table."
+    },
+    "spacing": "Dense. Use gap-4 for grids, p-4 or p-6 for panels. Eliminate excessive whitespace to maximize data visibility."
+  },
+  "surfaces": {
+    "style": "Grid Borders (The Technical Look)",
+    "rules": [
+      "No drop shadows for static containers.",
+      "Use 1px solid borders (border-border) to delineate sections. Do not use border-radius larger than sm.",
+      "Sharp edges.",
+      "Cardless design: do not wrap everything in floating white boxes. Use border-collapse and direct line separators."
+    ]
+  },
+  "components": {
+    "data_table": "Use shadcn table. Add sticky header. Dense padding (py-2 px-3). Hover state should be subtle (hover:bg-secondary). Add horizontal scrolling for many columns.",
+    "buttons": "Square or slightly rounded (rounded-sm). High contrast. Primary buttons must be International Klein Blue.",
+    "inputs": "Flat, 1px border. Focus state must have high contrast ring (ring-primary). Use shadcn forms.",
+    "lead_score_badge": "A small container using the Mono font, formatted like '[ 85 ]' or colored badges based on the score threshold.",
+    "progress_bar": "For scraping status, use a sharp, 4px height progress bar in International Klein Blue."
+  },
+  "media": {
+    "icons_library": "@phosphor-icons/react",
+    "icon_style": "Regular or Bold weight. Avoid Duotone for dense technical dashboards.",
+    "image_urls": [
+      {
+        "url": "https://images.unsplash.com/photo-1626123080782-10b336a160b4?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDk1Nzl8MHwxfHNlYXJjaHwyfHxhYnN0cmFjdCUyMGdlb21ldHJpYyUyMHRleHR1cmV8ZW58MHx8fHwxNzc2MzE2ODI0fDA&ixlib=rb-4.1.0&q=85",
+        "description": "Black and white geometric texture for the empty state background or authentication page.",
+        "category": "background"
+      }
+    ]
+  },
+  "motion": {
+    "interactions": "Instant or very fast (100ms). Minimalist micro-interactions.",
+    "loading_states": "Use skeleton rows in tables. For the scraping job, use a real-time terminal-like text feed (Retro-Futurism touch) or a strict deterministic progress bar."
+  },
+  "instructions_to_main_agent": [
+    "1. Setup fonts: Load 'Cabinet Grotesk', 'IBM Plex Sans', and 'JetBrains Mono'. Update Tailwind config to map these.",
+    "2. Update index.css with the provided tailwind_vars to set the 'Swiss & High-Contrast' theme. Note that --radius is reduced to 0.125rem for sharp edges.",
+    "3. Install '@phosphor-icons/react' using yarn.",
+    "4. Layout: Implement a fixed sidebar for the Scrape Input Form (Category, Location, Scrape Button), and a main scrollable area for KPI Cards and the Lead Results Table.",
+    "5. Avoid standard Shadcn 'Card' wrappers with shadows. Build a flat, grid-border UI using standard divs with border-b, border-r, etc.",
+    "6. Table: The table is the core of this app. Implement it using Shadcn, ensure it handles dense data well (Name, Address, Phone, Website, Email, Rating, Review Count, Lead Score). Include a 'Download CSV' action in the table toolbar.",
+    "7. All interactive elements MUST include a 'data-testid' attribute (e.g., data-testid='start-scrape-btn', data-testid='export-csv-btn', data-testid='search-category-input').",
+    "8. For Lead Quality Score, implement a visual indicator (badge or colored number) using the mono font and semantic colors (Green/Yellow/Red).",
+    "9. Use only Shadcn UI components for dropdowns, inputs, and tables, heavily styled to match the technical, flat aesthetic."
+  ]
+}
