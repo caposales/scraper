@@ -18,6 +18,7 @@ import io
 import csv
 import httpx
 import asyncio
+import resend
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -27,6 +28,11 @@ motor_client = AsyncIOMotorClient(mongo_url)
 db = motor_client[os.environ['DB_NAME']]
 
 GOOGLE_PLACES_KEY = os.environ.get('GOOGLE_PLACES_KEY', '')
+RESEND_API_KEY = os.environ.get('RESEND_API_KEY', '')
+SENDER_EMAIL = os.environ.get('SENDER_EMAIL', 'onboarding@resend.dev')
+
+if RESEND_API_KEY:
+    resend.api_key = RESEND_API_KEY
 
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
@@ -69,6 +75,17 @@ class BatchScrapeRequest(BaseModel):
 
 class LeadStatusUpdate(BaseModel):
     status: str  # new, contacted, interested, closed_won, closed_lost
+
+
+class LeadNotesUpdate(BaseModel):
+    notes: str
+
+
+class OutreachEmailRequest(BaseModel):
+    lead_id: str
+    recipient_email: str
+    subject: str
+    body_html: str
 
 
 # --- Pain Point Detection ---
@@ -261,6 +278,92 @@ def analyze_review_text(reviews_list):
         "pain_points": list(pain_points.keys()),
         "service_opportunities": service_opportunities,
     }
+
+
+# --- Duplicate Detection ---
+async def find_duplicate(lead_data, current_job_id):
+    """Check if a lead already exists in another job. Match by phone or name+address."""
+    name = (lead_data.get("name") or "").strip().lower()
+    phone = (lead_data.get("phone") or "").strip()
+    address = (lead_data.get("address") or "").strip().lower()
+
+    if phone and len(phone) > 5:
+        existing = await db.leads.find_one(
+            {"phone": phone, "job_id": {"$ne": current_job_id}},
+            {"_id": 0, "id": 1, "job_id": 1, "name": 1}
+        )
+        if existing:
+            return existing
+
+    if name and address and len(address) > 10:
+        existing = await db.leads.find_one(
+            {"job_id": {"$ne": current_job_id}},
+            {"_id": 0, "id": 1, "job_id": 1, "name": 1, "address": 1}
+        )
+        # Fuzzy match: check if name starts the same way
+        if existing:
+            existing_name = (existing.get("name") or "").strip().lower()
+            existing_addr = (existing.get("address") or "").strip().lower()
+            if existing_name == name and address[:20] == existing_addr[:20]:
+                return existing
+
+    return None
+
+
+# --- Outreach Email Generation ---
+def generate_outreach_email(lead):
+    """Generate a personalized cold outreach email based on lead's pain points."""
+    name = lead.get("name", "Business Owner")
+    pain_points = []
+    review = lead.get("review_analysis") or {}
+    opportunities = review.get("service_opportunities", [])
+
+    if opportunities:
+        for opp in opportunities[:3]:
+            pain_points.append({
+                "label": opp["label"],
+                "service": opp["service"],
+                "pitch": opp["pitch_angle"],
+                "quotes": opp.get("quotes", []),
+            })
+
+    score_reasons = lead.get("score_reasons", [])
+
+    # Build personalized subject
+    if pain_points:
+        subject = f"Quick question about {name}'s online presence"
+    elif "No website" in score_reasons:
+        subject = f"{name} - are you getting leads online?"
+    elif "No SSL" in score_reasons:
+        subject = f"Quick security note about {name}'s website"
+    else:
+        subject = f"Growth opportunity for {name}"
+
+    # Build HTML body
+    opening = f"<p>Hi there,</p><p>I was researching <strong>{name}</strong> and noticed a few things that caught my attention:</p>"
+
+    findings = "<ul>"
+    if "No website" in score_reasons:
+        findings += "<li>You don't appear to have a website yet - that's a huge untapped opportunity for new customers finding you online.</li>"
+    if "No SSL" in score_reasons:
+        findings += "<li>Your website doesn't have SSL (https) - this can hurt your Google ranking and makes visitors see a 'Not Secure' warning.</li>"
+    if "Low rating" in score_reasons or "Below avg rating" in score_reasons:
+        findings += "<li>Your Google rating could use a boost - I have strategies that help businesses get more positive reviews.</li>"
+    if "Very few reviews" in score_reasons or "No reviews" in score_reasons:
+        findings += "<li>You have very few Google reviews - more reviews = more trust = more customers.</li>"
+
+    for pp in pain_points:
+        findings += f"<li><strong>{pp['label']}</strong>: {pp['pitch']}</li>"
+
+    findings += "</ul>"
+
+    if findings == "<ul></ul>":
+        findings = "<p>I help local businesses like yours grow their online presence and get more customers through the door.</p>"
+
+    closing = "<p>I'd love to have a quick 10-minute chat about how I can help. Would this week work?</p><p>Best regards</p>"
+
+    body = opening + findings + closing
+    return subject, body
 
 
 # ========================================================
@@ -532,11 +635,11 @@ async def run_scrape_job(job_id: str, category: str, location: str):
 
             await browser.close()
 
-        # Save leads to DB
+        # Save leads to DB with duplicate detection
         leads = []
         for result in results:
             score, reasons = calculate_lead_score(result)
-            leads.append({
+            lead = {
                 "id": str(uuid.uuid4()),
                 "job_id": job_id,
                 "name": result['name'],
@@ -554,7 +657,17 @@ async def run_scrape_job(job_id: str, category: str, location: str):
                 "pipeline_status": "new",
                 "pipeline_updated_at": None,
                 "pipeline_notes": "",
-            })
+                "is_duplicate": False,
+                "duplicate_of_job": None,
+                "duplicate_of_lead": None,
+            }
+            # Check for duplicates across other jobs
+            dup = await find_duplicate(lead, job_id)
+            if dup:
+                lead["is_duplicate"] = True
+                lead["duplicate_of_job"] = dup.get("job_id", "")
+                lead["duplicate_of_lead"] = dup.get("id", "")
+            leads.append(lead)
 
         if leads:
             await db.leads.insert_many(leads)
@@ -855,6 +968,7 @@ async def get_config():
     return {
         "scraper_ready": True,
         "google_places_configured": bool(GOOGLE_PLACES_KEY),
+        "resend_configured": bool(RESEND_API_KEY),
     }
 
 
@@ -972,6 +1086,73 @@ async def update_lead_status(lead_id: str, body: LeadStatusUpdate):
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Lead not found")
     return {"status": "updated", "pipeline_status": body.status}
+
+
+@api_router.patch("/leads/{lead_id}/notes")
+async def update_lead_notes(lead_id: str, body: LeadNotesUpdate):
+    """Update a lead's pipeline notes (manual tracking for calls, meetings, etc.)."""
+    result = await db.leads.update_one(
+        {"id": lead_id},
+        {"$set": {"pipeline_notes": body.notes, "pipeline_updated_at": datetime.now(timezone.utc).isoformat()}}
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    return {"status": "updated"}
+
+
+@api_router.get("/leads/{lead_id}/generate-email")
+async def generate_email_for_lead(lead_id: str):
+    """Auto-generate a personalized outreach email for a lead based on their pain points."""
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    subject, body = generate_outreach_email(lead)
+    return {
+        "subject": subject,
+        "body_html": body,
+        "recipient_email": lead.get("email", ""),
+        "lead_name": lead.get("name", ""),
+    }
+
+
+@api_router.post("/leads/{lead_id}/send-email")
+async def send_outreach_email(lead_id: str, req: OutreachEmailRequest):
+    """Send an outreach email via Resend and auto-mark lead as contacted."""
+    if not RESEND_API_KEY:
+        raise HTTPException(status_code=400, detail="Resend API key not configured")
+
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    try:
+        params = {
+            "from": SENDER_EMAIL,
+            "to": [req.recipient_email],
+            "subject": req.subject,
+            "html": req.body_html,
+        }
+        email_result = await asyncio.to_thread(resend.Emails.send, params)
+
+        # Auto-mark as contacted
+        await db.leads.update_one(
+            {"id": lead_id},
+            {"$set": {
+                "pipeline_status": "contacted",
+                "pipeline_updated_at": datetime.now(timezone.utc).isoformat(),
+                "pipeline_notes": f"Email sent to {req.recipient_email} on {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}",
+                "outreach_email_id": email_result.get("id", ""),
+            }}
+        )
+
+        return {
+            "status": "sent",
+            "email_id": email_result.get("id"),
+            "message": f"Email sent to {req.recipient_email}",
+        }
+    except Exception as e:
+        logger.error(f"Email send failed for lead {lead_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to send email: {str(e)}")
 
 
 @api_router.get("/scrape/jobs/{job_id}/csv")
@@ -1126,7 +1307,7 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
             # Save leads for this location
             for result in results:
                 score, reasons = calculate_lead_score(result)
-                all_leads.append({
+                lead = {
                     "id": str(uuid.uuid4()),
                     "job_id": job_id,
                     "name": result['name'],
@@ -1145,7 +1326,16 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
                     "pipeline_updated_at": None,
                     "pipeline_notes": "",
                     "source_location": location,
-                })
+                    "is_duplicate": False,
+                    "duplicate_of_job": None,
+                    "duplicate_of_lead": None,
+                }
+                dup = await find_duplicate(lead, job_id)
+                if dup:
+                    lead["is_duplicate"] = True
+                    lead["duplicate_of_job"] = dup.get("job_id", "")
+                    lead["duplicate_of_lead"] = dup.get("id", "")
+                all_leads.append(lead)
 
         if all_leads:
             await db.leads.insert_many(all_leads)

@@ -393,6 +393,143 @@ class LeadHunterAPITester:
         
         return success
 
+    def test_resend_config(self):
+        """Test /api/config endpoint for Resend configuration"""
+        success, response = self.run_test(
+            "Config - Check Resend configured",
+            "GET",
+            "config",
+            200
+        )
+        if success:
+            resend_configured = response.get('resend_configured', False)
+            print(f"   Resend configured: {resend_configured}")
+            return resend_configured
+        return False
+
+    def test_generate_email(self, lead_id):
+        """Test GET /api/leads/{id}/generate-email endpoint"""
+        success, response = self.run_test(
+            f"Generate Email - Create personalized email for lead",
+            "GET",
+            f"leads/{lead_id}/generate-email",
+            200
+        )
+        
+        if success:
+            subject = response.get('subject', '')
+            body_html = response.get('body_html', '')
+            recipient_email = response.get('recipient_email', '')
+            lead_name = response.get('lead_name', '')
+            
+            print(f"   Subject: {subject[:50]}...")
+            print(f"   Body length: {len(body_html)} chars")
+            print(f"   Recipient: {recipient_email}")
+            print(f"   Lead name: {lead_name}")
+            
+            # Validate response structure
+            if subject and body_html:
+                return True, response
+            else:
+                print("   ❌ Missing required fields in response")
+                return False, {}
+        
+        return False, {}
+
+    def test_send_email(self, lead_id, email_data):
+        """Test POST /api/leads/{id}/send-email endpoint"""
+        # Note: This will only work in test mode with verified email addresses
+        test_data = {
+            "lead_id": lead_id,
+            "recipient_email": "onboarding@resend.dev",  # Use verified test email
+            "subject": email_data.get('subject', 'Test Subject'),
+            "body_html": email_data.get('body_html', '<p>Test email body</p>')
+        }
+        
+        success, response = self.run_test(
+            f"Send Email - Send outreach email via Resend",
+            "POST",
+            f"leads/{lead_id}/send-email",
+            200,
+            data=test_data
+        )
+        
+        if success:
+            status = response.get('status', '')
+            email_id = response.get('email_id', '')
+            message = response.get('message', '')
+            
+            print(f"   Status: {status}")
+            print(f"   Email ID: {email_id}")
+            print(f"   Message: {message}")
+            
+            return True
+        
+        return False
+
+    def test_update_notes(self, lead_id):
+        """Test PATCH /api/leads/{id}/notes endpoint"""
+        test_notes = f"Test notes added at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+        test_data = {"notes": test_notes}
+        
+        success, response = self.run_test(
+            f"Update Notes - Add notes to lead",
+            "PATCH",
+            f"leads/{lead_id}/notes",
+            200,
+            data=test_data
+        )
+        
+        if success:
+            print(f"   Notes updated successfully")
+            return True
+        
+        return False
+
+    def test_notes_not_found(self):
+        """Test PATCH /api/leads/{id}/notes endpoint with non-existent lead"""
+        fake_lead_id = "non-existent-lead-id"
+        test_data = {"notes": "Test notes"}
+        
+        success, response = self.run_test(
+            f"Update Notes - Non-existent lead",
+            "PATCH",
+            f"leads/{fake_lead_id}/notes",
+            404,
+            data=test_data
+        )
+        
+        return success
+
+    def test_duplicate_detection_logic(self, job_data):
+        """Test duplicate detection by checking leads in job data"""
+        leads = job_data.get('leads', [])
+        duplicate_count = 0
+        
+        print(f"\n🔍 Checking duplicate detection in {len(leads)} leads...")
+        
+        for lead in leads:
+            if lead.get('is_duplicate', False):
+                duplicate_count += 1
+                print(f"   Found duplicate: {lead.get('name', 'Unknown')} (from job {lead.get('duplicate_of_job', 'unknown')[:8]}...)")
+        
+        print(f"   Total duplicates found: {duplicate_count}")
+        
+        # This is a passive test - we just check if the duplicate detection fields are present
+        # and properly structured
+        for lead in leads:
+            if 'is_duplicate' not in lead:
+                print(f"   ❌ Lead missing is_duplicate field: {lead.get('name', 'Unknown')}")
+                return False
+            
+            if lead.get('is_duplicate', False):
+                if not lead.get('duplicate_of_job') or not lead.get('duplicate_of_lead'):
+                    print(f"   ❌ Duplicate lead missing reference fields: {lead.get('name', 'Unknown')}")
+                    return False
+        
+        print(f"   ✅ Duplicate detection fields properly structured")
+        return True
+
 def main():
     print("🚀 Starting LeadHunter API Tests")
     print("=" * 50)
@@ -406,6 +543,11 @@ def main():
     scraper_ready = tester.test_config_endpoint()
     if not scraper_ready:
         print("⚠️  Warning: Scraper not ready according to config")
+    
+    # Test Resend configuration
+    resend_configured = tester.test_resend_config()
+    if not resend_configured:
+        print("⚠️  Warning: Resend not configured")
     
     tester.test_stats_endpoint()
     
@@ -444,6 +586,9 @@ def main():
             
             # Test review analysis (should work on completed job)
             tester.test_review_analysis(existing_job_id)
+            
+            # Test duplicate detection logic
+            tester.test_duplicate_detection_logic(job_data)
     else:
         print("⚠️  No completed jobs found to test advanced features")
     
@@ -504,6 +649,7 @@ def main():
     
     # Find a lead to test status updates
     test_lead_id = None
+    test_lead_with_email = None
     if completed_job:
         success, job_data = tester.test_job_details(existing_job_id)
         if success and job_data.get('leads'):
@@ -511,6 +657,13 @@ def main():
             if leads:
                 test_lead_id = leads[0].get('id')
                 print(f"   Using lead ID for testing: {test_lead_id}")
+                
+                # Find a lead with email for outreach testing
+                for lead in leads:
+                    if lead.get('email'):
+                        test_lead_with_email = lead
+                        print(f"   Found lead with email: {lead.get('name', 'Unknown')} ({lead.get('email')})")
+                        break
     
     if test_lead_id:
         # Test valid status update
@@ -518,9 +671,44 @@ def main():
         
         # Test invalid status validation
         tester.test_lead_status_validation(test_lead_id)
+        
+        # Test notes update
+        tester.test_update_notes(test_lead_id)
     
     # Test non-existent lead
     tester.test_lead_status_not_found()
+    tester.test_notes_not_found()
+    
+    # Test new email outreach features
+    print("\n📧 Testing Email Outreach Features")
+    print("-" * 30)
+    
+    if test_lead_with_email and resend_configured:
+        lead_id = test_lead_with_email.get('id')
+        
+        # Test email generation
+        email_success, email_data = tester.test_generate_email(lead_id)
+        
+        if email_success:
+            # Test email sending (only if Resend is configured)
+            tester.test_send_email(lead_id, email_data)
+    elif not test_lead_with_email:
+        print("⚠️  No leads with email found for outreach testing")
+    elif not resend_configured:
+        print("⚠️  Resend not configured - skipping email send test")
+        
+        # Still test email generation even without Resend
+        if test_lead_id:
+            tester.test_generate_email(test_lead_id)
+    
+    # Test email generation with non-existent lead
+    fake_lead_id = "non-existent-lead-id"
+    tester.run_test(
+        "Generate Email - Non-existent lead",
+        "GET",
+        f"leads/{fake_lead_id}/generate-email",
+        404
+    )
     
     # Print final results
     print("\n" + "=" * 50)

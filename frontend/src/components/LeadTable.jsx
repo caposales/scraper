@@ -5,6 +5,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
@@ -12,10 +13,17 @@ import {
   Tooltip, TooltipContent, TooltipTrigger,
 } from "@/components/ui/tooltip";
 import {
+  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
+} from "@/components/ui/dialog";
+import {
   ArrowUpDown, Star, ExternalLink, Phone, ChevronDown, ChevronRight,
   AlertTriangle, Lightbulb, Quote, Search, X, ChevronsLeft, ChevronsRight,
-  ChevronLeft as PageLeft, ChevronRight as PageRight,
+  ChevronLeft as PageLeft, ChevronRight as PageRight, Copy, Send, StickyNote, Loader2,
 } from "lucide-react";
+import axios from "axios";
+import { toast } from "sonner";
+
+const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
 function ScoreBadge({ score }) {
   let cls = "text-red-700 bg-red-50 border-red-200";
@@ -107,6 +115,59 @@ export default function LeadTable({ leads, onStatusChange }) {
   // Pagination
   const [page, setPage] = useState(1);
   const [perPage, setPerPage] = useState(25);
+
+  // Outreach email dialog
+  const [emailDialog, setEmailDialog] = useState(null); // { leadId, email, subject, body }
+  const [emailSending, setEmailSending] = useState(false);
+
+  // Notes editing
+  const [editingNotes, setEditingNotes] = useState(null); // { leadId, notes }
+
+  const openOutreachDialog = async (lead, e) => {
+    e.stopPropagation();
+    try {
+      const res = await axios.get(`${API}/leads/${lead.id}/generate-email`);
+      setEmailDialog({
+        leadId: lead.id,
+        recipientEmail: lead.email || "",
+        subject: res.data.subject,
+        bodyHtml: res.data.body_html,
+        leadName: lead.name,
+      });
+    } catch (err) {
+      toast.error("Failed to generate outreach email");
+    }
+  };
+
+  const sendOutreach = async () => {
+    if (!emailDialog) return;
+    if (!emailDialog.recipientEmail) { toast.error("No recipient email"); return; }
+    setEmailSending(true);
+    try {
+      await axios.post(`${API}/leads/${emailDialog.leadId}/send-email`, {
+        lead_id: emailDialog.leadId,
+        recipient_email: emailDialog.recipientEmail,
+        subject: emailDialog.subject,
+        body_html: emailDialog.bodyHtml,
+      });
+      toast.success("Email sent! Lead marked as Contacted.");
+      setEmailDialog(null);
+      if (onStatusChange) onStatusChange(emailDialog.leadId, "contacted");
+    } catch (err) {
+      toast.error(err.response?.data?.detail || "Failed to send email");
+    }
+    setEmailSending(false);
+  };
+
+  const saveNotes = async (leadId, notes) => {
+    try {
+      await axios.patch(`${API}/leads/${leadId}/notes`, { notes });
+      toast.success("Notes saved");
+      setEditingNotes(null);
+    } catch (err) {
+      toast.error("Failed to save notes");
+    }
+  };
 
   const toggleSort = (field) => {
     if (sortField === field) setSortDir(sortDir === "asc" ? "desc" : "asc");
@@ -285,6 +346,14 @@ export default function LeadTable({ leads, onStatusChange }) {
                       <div className="flex items-center gap-1.5">
                         {hasIntel ? <ChevronDown size={12} className="text-amber-600 shrink-0" /> : <ChevronRight size={12} className="text-muted-foreground/40 shrink-0" />}
                         <span className="truncate">{lead.name}</span>
+                        {lead.is_duplicate && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span className="text-[9px] font-mono font-semibold px-1 py-0 border border-purple-200 bg-purple-50 text-purple-700 shrink-0" data-testid="duplicate-badge">DUP</span>
+                            </TooltipTrigger>
+                            <TooltipContent>Duplicate - exists in another job</TooltipContent>
+                          </Tooltip>
+                        )}
                       </div>
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground max-w-[200px] truncate">{lead.address || "-"}</TableCell>
@@ -315,15 +384,63 @@ export default function LeadTable({ leads, onStatusChange }) {
                     <TableRow key={`${lead.id}-detail`} className="hover:bg-transparent">
                       <TableCell colSpan={11} className="p-0">
                         <div className="expand-content bg-secondary/50 border-t px-6 py-4">
-                          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                            {/* Score breakdown */}
                             <div>
                               <h4 className="text-xs font-heading font-semibold uppercase tracking-wider text-muted-foreground mb-2">Lead Score Breakdown</h4>
                               <div className="flex flex-wrap gap-1.5">
                                 {(lead.score_reasons || []).map((r, i) => <Badge key={i} variant="outline" className="text-[10px] font-mono rounded-sm">{r}</Badge>)}
                                 {lead.score_reasons?.length === 0 && <span className="text-xs text-muted-foreground">Low priority - business appears well-optimized</span>}
                               </div>
+                              {lead.is_duplicate && (
+                                <div className="mt-2 p-2 border border-purple-200 bg-purple-50 text-[11px] text-purple-700 font-mono">
+                                  DUPLICATE - exists in job {lead.duplicate_of_job?.slice(0, 8)}...
+                                </div>
+                              )}
+                              {/* Notes */}
+                              <div className="mt-3">
+                                <h4 className="text-xs font-heading font-semibold uppercase tracking-wider text-muted-foreground mb-1.5 flex items-center gap-1"><StickyNote size={11} />Notes</h4>
+                                {editingNotes?.leadId === lead.id ? (
+                                  <div className="space-y-1.5">
+                                    <Textarea
+                                      value={editingNotes.notes}
+                                      onChange={(e) => setEditingNotes({ ...editingNotes, notes: e.target.value })}
+                                      className="text-xs h-16 resize-none"
+                                      placeholder="Add call notes, follow-up dates, deal details..."
+                                      data-testid="lead-notes-textarea"
+                                      onClick={(e) => e.stopPropagation()}
+                                    />
+                                    <div className="flex gap-1">
+                                      <Button size="sm" className="h-6 text-[10px]" onClick={(e) => { e.stopPropagation(); saveNotes(lead.id, editingNotes.notes); }} data-testid="save-notes-btn">Save</Button>
+                                      <Button size="sm" variant="ghost" className="h-6 text-[10px]" onClick={(e) => { e.stopPropagation(); setEditingNotes(null); }}>Cancel</Button>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div
+                                    className="text-xs text-muted-foreground cursor-pointer hover:bg-muted/50 p-1.5 border border-dashed border-border min-h-[32px]"
+                                    onClick={(e) => { e.stopPropagation(); setEditingNotes({ leadId: lead.id, notes: lead.pipeline_notes || "" }); }}
+                                    data-testid="edit-notes-trigger"
+                                  >
+                                    {lead.pipeline_notes || "Click to add notes..."}
+                                  </div>
+                                )}
+                              </div>
+                              {/* Outreach button */}
+                              <div className="mt-3">
+                                <Button
+                                  size="sm"
+                                  className="h-7 text-xs"
+                                  onClick={(e) => openOutreachDialog(lead, e)}
+                                  disabled={!lead.email && lead.email_status !== "found"}
+                                  data-testid="send-outreach-btn"
+                                >
+                                  <Send size={12} className="mr-1.5" />
+                                  {lead.email ? "Send Outreach Email" : "No email - extract first"}
+                                </Button>
+                              </div>
                             </div>
-                            <div>
+                            {/* Sales Intel */}
+                            <div className="lg:col-span-2">
                               <h4 className="text-xs font-heading font-semibold uppercase tracking-wider text-muted-foreground mb-2 flex items-center gap-1.5"><Lightbulb size={12} />Sales Intelligence</h4>
                               {!review || review.status !== "completed" ? (
                                 <p className="text-xs text-muted-foreground">Run &quot;Analyze Reviews&quot; to scan for pain points and sales opportunities.</p>
@@ -414,6 +531,57 @@ export default function LeadTable({ leads, onStatusChange }) {
           </Select>
         </div>
       )}
+
+      {/* Outreach Email Dialog */}
+      <Dialog open={!!emailDialog} onOpenChange={() => setEmailDialog(null)}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="font-heading">Send Outreach Email</DialogTitle>
+            <DialogDescription>
+              Auto-generated based on {emailDialog?.leadName || "lead"}&apos;s pain points. Edit before sending.
+            </DialogDescription>
+          </DialogHeader>
+          {emailDialog && (
+            <div className="space-y-3 py-2">
+              <div>
+                <label className="text-xs font-medium text-muted-foreground mb-1 block">To</label>
+                <Input
+                  value={emailDialog.recipientEmail}
+                  onChange={(e) => setEmailDialog({ ...emailDialog, recipientEmail: e.target.value })}
+                  placeholder="recipient@email.com"
+                  className="h-8 text-sm font-mono"
+                  data-testid="outreach-email-to"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-muted-foreground mb-1 block">Subject</label>
+                <Input
+                  value={emailDialog.subject}
+                  onChange={(e) => setEmailDialog({ ...emailDialog, subject: e.target.value })}
+                  className="h-8 text-sm"
+                  data-testid="outreach-email-subject"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-muted-foreground mb-1 block">Body (HTML)</label>
+                <Textarea
+                  value={emailDialog.bodyHtml}
+                  onChange={(e) => setEmailDialog({ ...emailDialog, bodyHtml: e.target.value })}
+                  className="text-xs h-40 resize-y font-mono"
+                  data-testid="outreach-email-body"
+                />
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEmailDialog(null)} className="text-sm h-8">Cancel</Button>
+            <Button onClick={sendOutreach} disabled={emailSending} className="text-sm h-8" data-testid="send-email-btn">
+              {emailSending ? <Loader2 size={14} className="animate-spin mr-1.5" /> : <Send size={14} className="mr-1.5" />}
+              {emailSending ? "Sending..." : "Send Email"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
