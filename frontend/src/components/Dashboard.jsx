@@ -1,0 +1,618 @@
+import { useState, useEffect, useCallback } from "react";
+import axios from "axios";
+import { toast } from "sonner";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { Progress } from "@/components/ui/progress";
+import { Badge } from "@/components/ui/badge";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import {
+  Search,
+  MapPin,
+  Download,
+  Mail,
+  Trash2,
+  Globe,
+  Loader2,
+  AlertCircle,
+  Users,
+  AtSign,
+  Target,
+  Menu,
+  X,
+  ChevronRight,
+  MessageSquareWarning,
+  BarChart3,
+  Plus,
+} from "lucide-react";
+import LeadTable from "@/components/LeadTable";
+
+const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
+
+const QUICK_CATEGORIES = [
+  "Dentists",
+  "Chiropractors",
+  "Landscaping",
+  "Plumbing",
+  "HVAC",
+  "Roofing",
+  "Auto Repair",
+  "Restaurants",
+  "Real Estate",
+  "Attorneys",
+];
+
+export default function Dashboard() {
+  const [category, setCategory] = useState("");
+  const [location, setLocation] = useState("");
+  const [jobs, setJobs] = useState([]);
+  const [selectedJobId, setSelectedJobId] = useState(null);
+  const [selectedJob, setSelectedJob] = useState(null);
+  const [stats, setStats] = useState({
+    total_jobs: 0,
+    total_leads: 0,
+    total_emails: 0,
+    avg_lead_score: 0,
+  });
+  const [isLoading, setIsLoading] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [apiConfigured, setApiConfigured] = useState(true);
+
+  const fetchJobs = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API}/scrape/jobs`);
+      setJobs(res.data);
+    } catch (e) {
+      console.error("Failed to fetch jobs", e);
+    }
+  }, []);
+
+  const fetchStats = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API}/scrape/stats`);
+      setStats(res.data);
+    } catch (e) {
+      console.error("Failed to fetch stats", e);
+    }
+  }, []);
+
+  useEffect(() => {
+    const checkConfig = async () => {
+      try {
+        const res = await axios.get(`${API}/config`);
+        setApiConfigured(res.data.serpapi_configured);
+      } catch (e) {
+        console.error(e);
+      }
+    };
+    checkConfig();
+    fetchJobs();
+    fetchStats();
+  }, [fetchJobs, fetchStats]);
+
+  // Poll selected job
+  useEffect(() => {
+    if (!selectedJobId) return;
+    let active = true;
+
+    const poll = async () => {
+      try {
+        const res = await axios.get(`${API}/scrape/jobs/${selectedJobId}`);
+        if (!active) return;
+        setSelectedJob(res.data);
+        if (
+          res.data.status === "completed" ||
+          res.data.status === "error"
+        ) {
+          fetchJobs();
+          fetchStats();
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    };
+
+    poll();
+    const interval = setInterval(poll, 3000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [selectedJobId, fetchJobs, fetchStats]);
+
+  const startScrape = async () => {
+    if (!category.trim() || !location.trim()) {
+      toast.error("Enter both category and location");
+      return;
+    }
+    setIsLoading(true);
+    try {
+      const res = await axios.post(`${API}/scrape`, {
+        category: category.trim(),
+        location: location.trim(),
+      });
+      setSelectedJobId(res.data.id);
+      toast.success("Scrape started");
+      fetchJobs();
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Failed to start scrape");
+    }
+    setIsLoading(false);
+  };
+
+  const startEmailExtraction = async () => {
+    try {
+      await axios.post(
+        `${API}/scrape/jobs/${selectedJobId}/extract-emails`
+      );
+      toast.success("Email extraction started");
+    } catch (e) {
+      toast.error("Failed to start email extraction");
+    }
+  };
+
+  const startReviewAnalysis = async () => {
+    try {
+      await axios.post(
+        `${API}/scrape/jobs/${selectedJobId}/analyze-reviews`
+      );
+      toast.success("Review analysis started");
+    } catch (e) {
+      toast.error(
+        e.response?.data?.detail || "Failed to start review analysis"
+      );
+    }
+  };
+
+  const downloadCSV = async () => {
+    try {
+      const response = await axios.get(
+        `${API}/scrape/jobs/${selectedJobId}/csv`,
+        { responseType: "blob" }
+      );
+      const url = window.URL.createObjectURL(new Blob([response.data]));
+      const link = document.createElement("a");
+      link.href = url;
+      link.setAttribute(
+        "download",
+        `${selectedJob?.category || "leads"}_${selectedJob?.location || "export"}.csv`
+      );
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (e) {
+      toast.error("Failed to download CSV");
+    }
+  };
+
+  const deleteJob = async (jobId) => {
+    try {
+      await axios.delete(`${API}/scrape/jobs/${jobId}`);
+      if (selectedJobId === jobId) {
+        setSelectedJobId(null);
+        setSelectedJob(null);
+      }
+      fetchJobs();
+      fetchStats();
+      toast.success("Job deleted");
+    } catch (e) {
+      toast.error("Failed to delete job");
+    }
+  };
+
+  const isJobActive = selectedJob && !["completed", "error"].includes(selectedJob.status);
+  const leads = selectedJob?.leads || [];
+
+  const statusColor = {
+    pending: "text-muted-foreground",
+    scraping: "text-primary",
+    extracting_emails: "text-primary",
+    analyzing_reviews: "text-primary",
+    completed: "text-emerald-700",
+    error: "text-red-600",
+  };
+
+  const statusLabel = {
+    pending: "Queued",
+    scraping: "Scraping...",
+    extracting_emails: "Extracting Emails...",
+    analyzing_reviews: "Analyzing Reviews...",
+    completed: "Done",
+    error: "Error",
+  };
+
+  return (
+    <TooltipProvider delayDuration={200}>
+      <div className="flex h-screen overflow-hidden">
+        {/* Mobile toggle */}
+        <button
+          data-testid="sidebar-toggle-btn"
+          className="fixed top-3 left-3 z-50 lg:hidden p-2 border bg-background"
+          onClick={() => setSidebarOpen(!sidebarOpen)}
+        >
+          {sidebarOpen ? <X size={18} /> : <Menu size={18} />}
+        </button>
+
+        {/* Sidebar */}
+        <aside
+          className={`${
+            sidebarOpen ? "translate-x-0" : "-translate-x-full"
+          } fixed lg:relative lg:translate-x-0 z-40 w-[320px] h-screen border-r bg-background flex flex-col transition-transform duration-150`}
+        >
+          {/* Logo */}
+          <div className="p-4 border-b">
+            <h1 className="font-heading text-xl font-extrabold tracking-tight text-foreground">
+              LEADHUNTER
+            </h1>
+            <p className="text-xs text-muted-foreground font-body mt-0.5">
+              Google Maps Lead Scraper
+            </p>
+          </div>
+
+          {/* Search Form */}
+          <div className="p-4 border-b space-y-3">
+            <div>
+              <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-1 block">
+                Category
+              </label>
+              <div className="relative">
+                <Search
+                  size={14}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+                />
+                <Input
+                  data-testid="search-category-input"
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value)}
+                  placeholder="e.g., Dentists"
+                  className="pl-8 h-9 text-sm font-body"
+                  onKeyDown={(e) => e.key === "Enter" && startScrape()}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-1 block">
+                Location
+              </label>
+              <div className="relative">
+                <MapPin
+                  size={14}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+                />
+                <Input
+                  data-testid="search-location-input"
+                  value={location}
+                  onChange={(e) => setLocation(e.target.value)}
+                  placeholder="e.g., Spokane, WA"
+                  className="pl-8 h-9 text-sm font-body"
+                  onKeyDown={(e) => e.key === "Enter" && startScrape()}
+                />
+              </div>
+            </div>
+
+            {/* Quick categories */}
+            <div className="flex flex-wrap gap-1.5">
+              {QUICK_CATEGORIES.map((cat) => (
+                <button
+                  key={cat}
+                  data-testid={`quick-cat-${cat.toLowerCase()}`}
+                  onClick={() => setCategory(cat)}
+                  className={`text-[11px] px-2 py-0.5 border font-mono transition-colors ${
+                    category === cat
+                      ? "bg-primary text-primary-foreground border-primary"
+                      : "bg-background text-muted-foreground hover:border-foreground/30"
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+
+            <Button
+              data-testid="start-scrape-btn"
+              onClick={startScrape}
+              disabled={isLoading || !apiConfigured}
+              className="w-full h-9 font-body text-sm rounded-sm"
+            >
+              {isLoading ? (
+                <Loader2 size={14} className="animate-spin mr-2" />
+              ) : (
+                <Plus size={14} className="mr-2" />
+              )}
+              {isLoading ? "Starting..." : "Start Scrape"}
+            </Button>
+
+            {!apiConfigured && (
+              <div className="flex items-start gap-2 p-2 border border-destructive/30 bg-red-50 text-xs text-red-700">
+                <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                <span>
+                  SerpAPI key not configured. Add <code className="font-mono">SERPAPI_KEY</code> to
+                  backend .env
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Job History */}
+          <div className="flex-1 overflow-y-auto">
+            <div className="p-3 border-b">
+              <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
+                Recent Jobs ({jobs.length})
+              </span>
+            </div>
+            {jobs.length === 0 ? (
+              <div className="p-4 text-center text-xs text-muted-foreground">
+                No jobs yet. Start a scrape above.
+              </div>
+            ) : (
+              jobs.map((job) => (
+                <div
+                  key={job.id}
+                  data-testid={`job-item-${job.id}`}
+                  onClick={() => setSelectedJobId(job.id)}
+                  className={`group flex items-center gap-2 px-3 py-2.5 border-b cursor-pointer transition-colors ${
+                    selectedJobId === job.id
+                      ? "bg-secondary"
+                      : "hover:bg-secondary/50"
+                  }`}
+                >
+                  <div className="flex-1 min-w-0">
+                    <div className="text-sm font-medium truncate">
+                      {job.category}
+                    </div>
+                    <div className="text-[11px] text-muted-foreground truncate flex items-center gap-1">
+                      <MapPin size={10} />
+                      {job.location}
+                    </div>
+                    <div className="flex items-center gap-2 mt-0.5">
+                      <span
+                        className={`text-[10px] font-mono font-medium ${
+                          statusColor[job.status] || "text-muted-foreground"
+                        }`}
+                      >
+                        {statusLabel[job.status] || job.status}
+                      </span>
+                      {job.total_leads > 0 && (
+                        <span className="text-[10px] text-muted-foreground font-mono">
+                          {job.total_leads} leads
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          data-testid={`delete-job-${job.id}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteJob(job.id);
+                          }}
+                          className="opacity-0 group-hover:opacity-100 p-1 hover:text-destructive transition-all"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent>Delete job</TooltipContent>
+                    </Tooltip>
+                    <ChevronRight
+                      size={14}
+                      className="text-muted-foreground"
+                    />
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </aside>
+
+        {/* Main Content */}
+        <main className="flex-1 flex flex-col overflow-hidden">
+          {/* KPI Bar */}
+          <div className="border-b grid grid-cols-2 lg:grid-cols-4 divide-x">
+            <KpiCard
+              label="Total Leads"
+              value={stats.total_leads}
+              icon={<Users size={16} />}
+              testId="kpi-total-leads"
+            />
+            <KpiCard
+              label="Emails Found"
+              value={stats.total_emails}
+              icon={<AtSign size={16} />}
+              testId="kpi-total-emails"
+            />
+            <KpiCard
+              label="Avg Score"
+              value={stats.avg_lead_score}
+              icon={<Target size={16} />}
+              testId="kpi-avg-score"
+              mono
+            />
+            <KpiCard
+              label="Total Jobs"
+              value={stats.total_jobs}
+              icon={<BarChart3 size={16} />}
+              testId="kpi-total-jobs"
+            />
+          </div>
+
+          {/* Content */}
+          {!selectedJob ? (
+            <EmptyState />
+          ) : (
+            <div className="flex-1 flex flex-col overflow-hidden">
+              {/* Toolbar */}
+              <div className="flex items-center justify-between px-4 py-2.5 border-b bg-background">
+                <div className="flex items-center gap-3">
+                  <h2 className="font-heading text-base font-semibold tracking-tight">
+                    {selectedJob.category}{" "}
+                    <span className="text-muted-foreground font-body font-normal text-sm">
+                      in {selectedJob.location}
+                    </span>
+                  </h2>
+                  <span
+                    className={`text-xs font-mono font-medium ${
+                      statusColor[selectedJob.status] || "text-muted-foreground"
+                    }`}
+                  >
+                    {statusLabel[selectedJob.status] || selectedJob.status}
+                  </span>
+                  {selectedJob.total_leads > 0 && (
+                    <Badge variant="secondary" className="text-[11px] font-mono">
+                      {selectedJob.total_leads} leads
+                    </Badge>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        data-testid="extract-emails-btn"
+                        variant="outline"
+                        size="sm"
+                        onClick={startEmailExtraction}
+                        disabled={isJobActive || leads.length === 0}
+                        className="h-7 text-xs font-body rounded-sm"
+                      >
+                        <Mail size={13} className="mr-1.5" />
+                        Extract Emails
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>Crawl websites for contact emails</TooltipContent>
+                  </Tooltip>
+
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        data-testid="analyze-reviews-btn"
+                        variant="outline"
+                        size="sm"
+                        onClick={startReviewAnalysis}
+                        disabled={isJobActive || leads.length === 0}
+                        className="h-7 text-xs font-body rounded-sm"
+                      >
+                        <MessageSquareWarning size={13} className="mr-1.5" />
+                        Analyze Reviews
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      Scan reviews for pain points & sales opportunities
+                    </TooltipContent>
+                  </Tooltip>
+
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        data-testid="export-csv-btn"
+                        variant="outline"
+                        size="sm"
+                        onClick={downloadCSV}
+                        disabled={leads.length === 0}
+                        className="h-7 text-xs font-body rounded-sm"
+                      >
+                        <Download size={13} className="mr-1.5" />
+                        CSV
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>Export leads to CSV</TooltipContent>
+                  </Tooltip>
+                </div>
+              </div>
+
+              {/* Progress */}
+              {isJobActive && (
+                <div className="px-4 py-2 border-b">
+                  <div className="flex items-center gap-3">
+                    <Loader2
+                      size={14}
+                      className="animate-spin text-primary"
+                    />
+                    <span className="text-xs text-muted-foreground font-body">
+                      {statusLabel[selectedJob.status]} {selectedJob.progress}%
+                    </span>
+                    <div className="flex-1">
+                      <Progress
+                        value={selectedJob.progress}
+                        className="h-1 rounded-none"
+                        data-testid="scrape-progress-bar"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Error message */}
+              {selectedJob.status === "error" && selectedJob.error_message && (
+                <div className="mx-4 mt-2 p-2.5 border border-destructive/30 bg-red-50 text-xs text-red-700 flex items-start gap-2">
+                  <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                  <span className="font-mono">{selectedJob.error_message}</span>
+                </div>
+              )}
+
+              {/* Table */}
+              <div className="flex-1 overflow-auto custom-scrollbar">
+                {isJobActive && leads.length === 0 ? (
+                  <div className="p-8 space-y-3">
+                    {[...Array(8)].map((_, i) => (
+                      <Skeleton key={i} className="h-8 w-full rounded-none" />
+                    ))}
+                  </div>
+                ) : (
+                  <LeadTable leads={leads} />
+                )}
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+    </TooltipProvider>
+  );
+}
+
+function KpiCard({ label, value, icon, testId, mono }) {
+  return (
+    <div className="px-4 py-3 flex items-center gap-3" data-testid={testId}>
+      <div className="text-muted-foreground">{icon}</div>
+      <div>
+        <div
+          className={`text-lg font-semibold leading-none ${
+            mono ? "font-mono" : "font-heading"
+          }`}
+        >
+          {value}
+        </div>
+        <div className="text-[11px] text-muted-foreground font-body mt-0.5">
+          {label}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function EmptyState() {
+  return (
+    <div className="flex-1 flex items-center justify-center">
+      <div className="text-center max-w-sm space-y-3">
+        <div className="mx-auto w-12 h-12 border-2 border-dashed border-border flex items-center justify-center">
+          <Globe size={20} className="text-muted-foreground" />
+        </div>
+        <h3 className="font-heading text-base font-semibold">
+          No job selected
+        </h3>
+        <p className="text-sm text-muted-foreground font-body">
+          Enter a business category and location in the sidebar, then hit
+          &quot;Start Scrape&quot; to find leads from Google Maps.
+        </p>
+      </div>
+    </div>
+  );
+}
