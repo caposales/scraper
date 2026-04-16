@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, BackgroundTasks, HTTPException
+from fastapi import FastAPI, APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from starlette.middleware.cors import CORSMiddleware
@@ -19,6 +19,7 @@ import csv
 import httpx
 import asyncio
 import resend
+from svix.webhooks import Webhook
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -33,6 +34,8 @@ SENDER_EMAIL = os.environ.get('SENDER_EMAIL', 'onboarding@resend.dev')
 
 if RESEND_API_KEY:
     resend.api_key = RESEND_API_KEY
+
+RESEND_WEBHOOK_SECRET = os.environ.get('RESEND_WEBHOOK_SECRET', '')
 
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
@@ -1181,7 +1184,7 @@ async def send_outreach_email(lead_id: str, req: OutreachEmailRequest):
 # ========================================================
 
 @api_router.post("/webhooks/resend")
-async def resend_webhook(request_data: dict):
+async def resend_webhook(request: Request):
     """
     Handle Resend webhook events for email tracking.
     Events: email.sent, email.delivered, email.opened, email.clicked,
@@ -1189,6 +1192,21 @@ async def resend_webhook(request_data: dict):
     Configure webhook URL in Resend dashboard:
     https://<your-domain>/api/webhooks/resend
     """
+    raw_body = await request.body()
+    headers = dict(request.headers)
+
+    # Verify webhook signature if secret is configured
+    if RESEND_WEBHOOK_SECRET:
+        try:
+            wh = Webhook(RESEND_WEBHOOK_SECRET)
+            request_data = wh.verify(raw_body, headers)
+        except Exception as e:
+            logger.warning(f"Webhook signature verification failed: {e}")
+            raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    else:
+        import json as _json
+        request_data = _json.loads(raw_body)
+
     event_type = request_data.get("type", "")
     data = request_data.get("data", {})
     email_id = data.get("email_id", "")
