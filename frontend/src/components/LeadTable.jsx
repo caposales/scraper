@@ -61,7 +61,38 @@ function IntelBadge({ review_analysis }) {
   );
 }
 
-export default function LeadTable({ leads }) {
+const PIPELINE_OPTIONS = [
+  { value: "new", label: "New", cls: "text-muted-foreground bg-muted border-border" },
+  { value: "contacted", label: "Contacted", cls: "text-blue-700 bg-blue-50 border-blue-200" },
+  { value: "interested", label: "Interested", cls: "text-amber-700 bg-amber-50 border-amber-200" },
+  { value: "closed_won", label: "Won", cls: "text-emerald-700 bg-emerald-50 border-emerald-200" },
+  { value: "closed_lost", label: "Lost", cls: "text-red-700 bg-red-50 border-red-200" },
+];
+
+function PipelineSelect({ leadId, currentStatus, onStatusChange }) {
+  const current = PIPELINE_OPTIONS.find(o => o.value === (currentStatus || "new")) || PIPELINE_OPTIONS[0];
+  return (
+    <Select
+      value={currentStatus || "new"}
+      onValueChange={(v) => onStatusChange(leadId, v)}
+    >
+      <SelectTrigger
+        className={`h-6 w-[100px] text-[10px] font-mono font-semibold border px-1.5 ${current.cls}`}
+        data-testid={`pipeline-select-${leadId}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {PIPELINE_OPTIONS.map(o => (
+          <SelectItem key={o.value} value={o.value} className="text-xs">{o.label}</SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+export default function LeadTable({ leads, onStatusChange }) {
   const [sortField, setSortField] = useState("lead_score");
   const [sortDir, setSortDir] = useState("desc");
   const [expandedRow, setExpandedRow] = useState(null);
@@ -71,6 +102,7 @@ export default function LeadTable({ leads }) {
   const [scoreFilter, setScoreFilter] = useState("all");
   const [emailFilter, setEmailFilter] = useState("all");
   const [siteFilter, setSiteFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
 
   // Pagination
   const [page, setPage] = useState(1);
@@ -104,8 +136,10 @@ export default function LeadTable({ leads }) {
     if (siteFilter === "has") result = result.filter(l => l.website);
     else if (siteFilter === "none") result = result.filter(l => !l.website);
 
+    if (statusFilter !== "all") result = result.filter(l => (l.pipeline_status || "new") === statusFilter);
+
     return result;
-  }, [leads, searchText, scoreFilter, emailFilter, siteFilter]);
+  }, [leads, searchText, scoreFilter, emailFilter, siteFilter, statusFilter]);
 
   // Sort
   const sorted = useMemo(() => {
@@ -127,8 +161,8 @@ export default function LeadTable({ leads }) {
   // Reset page when filters change
   const resetPage = () => setPage(1);
 
-  const hasFilters = searchText || scoreFilter !== "all" || emailFilter !== "all" || siteFilter !== "all";
-  const clearFilters = () => { setSearchText(""); setScoreFilter("all"); setEmailFilter("all"); setSiteFilter("all"); resetPage(); };
+  const hasFilters = searchText || scoreFilter !== "all" || emailFilter !== "all" || siteFilter !== "all" || statusFilter !== "all";
+  const clearFilters = () => { setSearchText(""); setScoreFilter("all"); setEmailFilter("all"); setSiteFilter("all"); setStatusFilter("all"); resetPage(); };
 
   if (leads.length === 0) return <div className="p-8 text-center text-sm text-muted-foreground">No leads yet.</div>;
 
@@ -187,6 +221,20 @@ export default function LeadTable({ leads }) {
           </SelectContent>
         </Select>
 
+        <Select value={statusFilter} onValueChange={(v) => { setStatusFilter(v); resetPage(); }}>
+          <SelectTrigger className="h-7 w-[130px] text-xs" data-testid="filter-status-select">
+            <SelectValue placeholder="Pipeline" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All Pipeline</SelectItem>
+            <SelectItem value="new">New</SelectItem>
+            <SelectItem value="contacted">Contacted</SelectItem>
+            <SelectItem value="interested">Interested</SelectItem>
+            <SelectItem value="closed_won">Closed Won</SelectItem>
+            <SelectItem value="closed_lost">Closed Lost</SelectItem>
+          </SelectContent>
+        </Select>
+
         {hasFilters && (
           <Button variant="ghost" size="sm" onClick={clearFilters} className="h-7 text-xs px-2" data-testid="clear-filters-btn">
             <X size={12} className="mr-1" />Clear
@@ -212,13 +260,14 @@ export default function LeadTable({ leads }) {
               <SortHeader field="rating">Rating</SortHeader>
               <SortHeader field="review_count">Reviews</SortHeader>
               <SortHeader field="lead_score" className="text-right">Score</SortHeader>
+              <TableHead className="whitespace-nowrap">Pipeline</TableHead>
               <TableHead className="whitespace-nowrap">Intel</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {paginated.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={10} className="text-center py-8 text-sm text-muted-foreground">
+                <TableCell colSpan={11} className="text-center py-8 text-sm text-muted-foreground">
                   No leads match your filters.
                 </TableCell>
               </TableRow>
@@ -256,12 +305,15 @@ export default function LeadTable({ leads }) {
                     </TableCell>
                     <TableCell className="text-xs font-mono text-center">{lead.review_count || "-"}</TableCell>
                     <TableCell className="text-right"><ScoreBadge score={lead.lead_score} /></TableCell>
+                    <TableCell onClick={(e) => e.stopPropagation()}>
+                      <PipelineSelect leadId={lead.id} currentStatus={lead.pipeline_status} onStatusChange={onStatusChange} />
+                    </TableCell>
                     <TableCell><IntelBadge review_analysis={lead.review_analysis} /></TableCell>
                   </TableRow>
 
                   {isExpanded && (
                     <TableRow key={`${lead.id}-detail`} className="hover:bg-transparent">
-                      <TableCell colSpan={10} className="p-0">
+                      <TableCell colSpan={11} className="p-0">
                         <div className="expand-content bg-secondary/50 border-t px-6 py-4">
                           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                             <div>

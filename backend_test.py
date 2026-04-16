@@ -23,6 +23,8 @@ class LeadHunterAPITester:
                 response = requests.get(url, headers=headers, params=params, timeout=30)
             elif method == 'POST':
                 response = requests.post(url, json=data, headers=headers, timeout=30)
+            elif method == 'PATCH':
+                response = requests.patch(url, json=data, headers=headers, timeout=30)
             elif method == 'PUT':
                 response = requests.put(url, json=data, headers=headers, timeout=30)
             elif method == 'DELETE':
@@ -284,6 +286,113 @@ class LeadHunterAPITester:
         )
         return success
 
+    def test_batch_scrape_validation(self):
+        """Test POST /api/scrape/batch endpoint validation"""
+        print("\n🔍 Testing Batch Scrape Validation...")
+        
+        # Test empty locations array
+        test_data = {
+            "category": "Test Dentists",
+            "locations": []
+        }
+        
+        success, response = self.run_test(
+            "Batch Scrape - Empty locations validation",
+            "POST",
+            "scrape/batch",
+            400,
+            data=test_data
+        )
+        
+        # Test too many locations (>10)
+        test_data = {
+            "category": "Test Dentists", 
+            "locations": [f"City {i}" for i in range(11)]
+        }
+        
+        success2, response2 = self.run_test(
+            "Batch Scrape - Too many locations validation",
+            "POST",
+            "scrape/batch",
+            400,
+            data=test_data
+        )
+        
+        return success and success2
+
+    def test_batch_scrape_creation(self):
+        """Test POST /api/scrape/batch endpoint - create batch job"""
+        test_data = {
+            "category": "Test Dentists",
+            "locations": ["Test City 1, WA", "Test City 2, OR"]
+        }
+        
+        success, response = self.run_test(
+            "Batch Scrape - Create batch job",
+            "POST",
+            "scrape/batch",
+            200,
+            data=test_data
+        )
+        
+        if success:
+            job_id = response.get('id')
+            batch_flag = response.get('batch', False)
+            locations = response.get('locations', [])
+            print(f"   Created batch job ID: {job_id}")
+            print(f"   Batch flag: {batch_flag}")
+            print(f"   Locations: {locations}")
+            return job_id
+        return None
+
+    def test_lead_status_update(self, lead_id):
+        """Test PATCH /api/leads/{id}/status endpoint"""
+        # Test valid status update
+        test_data = {"status": "contacted"}
+        
+        success, response = self.run_test(
+            f"Lead Status - Update to contacted",
+            "PATCH",
+            f"leads/{lead_id}/status",
+            200,
+            data=test_data
+        )
+        
+        if success:
+            print(f"   Updated status: {response.get('pipeline_status')}")
+        
+        return success
+
+    def test_lead_status_validation(self, lead_id):
+        """Test PATCH /api/leads/{id}/status endpoint validation"""
+        # Test invalid status
+        test_data = {"status": "invalid_status"}
+        
+        success, response = self.run_test(
+            f"Lead Status - Invalid status validation",
+            "PATCH", 
+            f"leads/{lead_id}/status",
+            400,
+            data=test_data
+        )
+        
+        return success
+
+    def test_lead_status_not_found(self):
+        """Test PATCH /api/leads/{id}/status endpoint with non-existent lead"""
+        fake_lead_id = "non-existent-lead-id"
+        test_data = {"status": "contacted"}
+        
+        success, response = self.run_test(
+            f"Lead Status - Non-existent lead",
+            "PATCH",
+            f"leads/{fake_lead_id}/status", 
+            404,
+            data=test_data
+        )
+        
+        return success
+
 def main():
     print("🚀 Starting LeadHunter API Tests")
     print("=" * 50)
@@ -370,6 +479,48 @@ def main():
         # Clean up - delete the test schedule
         print("\n🧹 Cleaning up test schedule")
         tester.test_delete_schedule(new_schedule_id)
+    
+    # Test new batch scraping features
+    print("\n🔄 Testing Batch Scraping Features")
+    print("-" * 30)
+    
+    # Test batch scrape validation
+    tester.test_batch_scrape_validation()
+    
+    # Test batch scrape creation (but don't run actual scrape)
+    batch_job_id = tester.test_batch_scrape_creation()
+    
+    if batch_job_id:
+        # Test job details for batch job
+        tester.test_job_details(batch_job_id)
+        
+        # Clean up batch job
+        print("\n🧹 Cleaning up batch test job")
+        tester.test_delete_job(batch_job_id)
+    
+    # Test pipeline status features
+    print("\n📊 Testing Pipeline Status Features")
+    print("-" * 30)
+    
+    # Find a lead to test status updates
+    test_lead_id = None
+    if completed_job:
+        success, job_data = tester.test_job_details(existing_job_id)
+        if success and job_data.get('leads'):
+            leads = job_data.get('leads', [])
+            if leads:
+                test_lead_id = leads[0].get('id')
+                print(f"   Using lead ID for testing: {test_lead_id}")
+    
+    if test_lead_id:
+        # Test valid status update
+        tester.test_lead_status_update(test_lead_id)
+        
+        # Test invalid status validation
+        tester.test_lead_status_validation(test_lead_id)
+    
+    # Test non-existent lead
+    tester.test_lead_status_not_found()
     
     # Print final results
     print("\n" + "=" * 50)

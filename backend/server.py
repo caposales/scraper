@@ -62,6 +62,15 @@ class ScheduleToggle(BaseModel):
     enabled: bool
 
 
+class BatchScrapeRequest(BaseModel):
+    category: str
+    locations: list  # ["Spokane, WA", "Seattle, WA", "Portland, OR"]
+
+
+class LeadStatusUpdate(BaseModel):
+    status: str  # new, contacted, interested, closed_won, closed_lost
+
+
 # --- Pain Point Detection ---
 PAIN_POINT_CATEGORIES = {
     "unreachable": {
@@ -542,6 +551,9 @@ async def run_scrape_job(job_id: str, category: str, location: str):
                 "lead_score": score,
                 "score_reasons": reasons,
                 "review_analysis": None,
+                "pipeline_status": "new",
+                "pipeline_updated_at": None,
+                "pipeline_notes": "",
             })
 
         if leads:
@@ -636,6 +648,9 @@ async def run_scrape_job_places_api(job_id: str, category: str, location: str):
                 "lead_score": score,
                 "score_reasons": reasons,
                 "review_analysis": review_analysis,
+                "pipeline_status": "new",
+                "pipeline_updated_at": None,
+                "pipeline_notes": "",
             })
 
         if leads:
@@ -911,6 +926,54 @@ async def start_review_analysis(job_id: str, background_tasks: BackgroundTasks):
     return {"status": "started"}
 
 
+@api_router.post("/scrape/batch")
+async def start_batch_scrape(req: BatchScrapeRequest, background_tasks: BackgroundTasks):
+    """Start a scrape for one category across multiple locations."""
+    if not req.locations or len(req.locations) == 0:
+        raise HTTPException(status_code=400, detail="At least one location required")
+    if len(req.locations) > 10:
+        raise HTTPException(status_code=400, detail="Maximum 10 locations per batch")
+
+    job_id = str(uuid.uuid4())
+    job = {
+        "id": job_id,
+        "category": req.category,
+        "location": " + ".join(req.locations),
+        "locations": req.locations,
+        "status": "pending",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "total_leads": 0,
+        "emails_found": 0,
+        "progress": 0,
+        "error_message": None,
+        "current_location": None,
+        "batch": True,
+    }
+    await db.scrape_jobs.insert_one(job)
+    job.pop("_id", None)
+
+    background_tasks.add_task(run_batch_scrape, job_id, req.category, req.locations)
+    return job
+
+
+@api_router.patch("/leads/{lead_id}/status")
+async def update_lead_status(lead_id: str, body: LeadStatusUpdate):
+    """Update a lead's pipeline status."""
+    valid = ["new", "contacted", "interested", "closed_won", "closed_lost"]
+    if body.status not in valid:
+        raise HTTPException(status_code=400, detail=f"Status must be one of: {', '.join(valid)}")
+    result = await db.leads.update_one(
+        {"id": lead_id},
+        {"$set": {
+            "pipeline_status": body.status,
+            "pipeline_updated_at": datetime.now(timezone.utc).isoformat(),
+        }}
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    return {"status": "updated", "pipeline_status": body.status}
+
+
 @api_router.get("/scrape/jobs/{job_id}/csv")
 async def download_csv(job_id: str):
     job = await db.scrape_jobs.find_one({"id": job_id}, {"_id": 0})
@@ -924,7 +987,7 @@ async def download_csv(job_id: str):
     output = io.StringIO()
     fieldnames = [
         "name", "address", "phone", "website", "email",
-        "rating", "review_count", "lead_score", "score_reasons",
+        "rating", "review_count", "lead_score", "pipeline_status", "score_reasons",
         "pain_points", "service_opportunities", "sample_quotes"
     ]
     writer = csv.DictWriter(output, fieldnames=fieldnames)
@@ -942,6 +1005,7 @@ async def download_csv(job_id: str):
             "rating": lead.get("rating", ""),
             "review_count": lead.get("review_count", ""),
             "lead_score": lead.get("lead_score", ""),
+            "pipeline_status": lead.get("pipeline_status", "new"),
             "score_reasons": "; ".join(lead.get("score_reasons", [])),
             "pain_points": "; ".join(review.get("pain_points", [])),
             "service_opportunities": "; ".join([o["service"] for o in opportunities]),
@@ -974,6 +1038,130 @@ async def get_stats():
         "total_emails": total_emails,
         "avg_lead_score": avg_score,
     }
+
+
+# ========================================================
+# BATCH MULTI-LOCATION SCRAPING
+# ========================================================
+
+async def run_batch_scrape(job_id: str, category: str, locations: list):
+    """Run scrape for same category across multiple locations sequentially."""
+    try:
+        total_locations = len(locations)
+        all_leads = []
+
+        for loc_idx, location in enumerate(locations):
+            loc_label = f"[{loc_idx + 1}/{total_locations}] {location}"
+            await db.scrape_jobs.update_one(
+                {"id": job_id},
+                {"$set": {
+                    "status": "scraping",
+                    "progress": int(loc_idx / total_locations * 100),
+                    "current_location": location,
+                }}
+            )
+            logger.info(f"Batch scrape {job_id}: {loc_label}")
+
+            query = f"{category} in {location}"
+            search_url = f"https://www.google.com/maps/search/{quote(query)}"
+            results = []
+
+            try:
+                async with async_playwright() as p:
+                    browser = await p.chromium.launch(headless=True, args=BROWSER_ARGS)
+                    context = await browser.new_context(user_agent=USER_AGENT, viewport={'width': 1920, 'height': 1080}, locale='en-US')
+                    page = await context.new_page()
+                    page.set_default_timeout(15000)
+
+                    await page.goto(search_url, wait_until='domcontentloaded')
+                    await page.wait_for_timeout(3000)
+                    await dismiss_consent(page)
+
+                    try:
+                        await page.wait_for_selector('[role="feed"]', timeout=15000)
+                    except Exception:
+                        h1 = await page.query_selector('h1')
+                        if h1:
+                            details = await extract_place_details(page)
+                            if details.get('name'):
+                                details['place_url'] = page.url
+                                results.append(details)
+
+                    if not results:
+                        await scroll_feed(page, max_scrolls=6)
+                        listings = await extract_feed_listings(page)
+
+                        for idx, listing in enumerate(listings):
+                            try:
+                                await page.goto(listing['href'], wait_until='domcontentloaded')
+                                await page.wait_for_timeout(2000)
+                                details = await extract_place_details(page)
+                                results.append({
+                                    'name': details.get('name') or listing.get('name', 'Unknown'),
+                                    'address': details.get('address', ''),
+                                    'phone': details.get('phone', ''),
+                                    'website': details.get('website', ''),
+                                    'rating': details.get('rating'),
+                                    'review_count': details.get('review_count'),
+                                    'place_url': listing['href'],
+                                })
+                            except Exception:
+                                results.append({
+                                    'name': listing.get('name', 'Unknown'),
+                                    'address': '', 'phone': '', 'website': '',
+                                    'rating': None, 'review_count': None,
+                                    'place_url': listing.get('href', ''),
+                                })
+
+                            sub_progress = int((loc_idx + (idx + 1) / max(len(listings), 1)) / total_locations * 100)
+                            await db.scrape_jobs.update_one(
+                                {"id": job_id}, {"$set": {"progress": min(sub_progress, 95)}}
+                            )
+
+                    await browser.close()
+
+            except Exception as e:
+                logger.warning(f"Batch scrape {job_id} location '{location}' failed: {e}")
+
+            # Save leads for this location
+            for result in results:
+                score, reasons = calculate_lead_score(result)
+                all_leads.append({
+                    "id": str(uuid.uuid4()),
+                    "job_id": job_id,
+                    "name": result['name'],
+                    "address": result.get('address', ''),
+                    "phone": result.get('phone', ''),
+                    "website": result.get('website', ''),
+                    "rating": result.get('rating'),
+                    "review_count": result.get('review_count'),
+                    "place_url": result.get('place_url', ''),
+                    "email": None,
+                    "email_status": "pending",
+                    "lead_score": score,
+                    "score_reasons": reasons,
+                    "review_analysis": None,
+                    "pipeline_status": "new",
+                    "pipeline_updated_at": None,
+                    "pipeline_notes": "",
+                    "source_location": location,
+                })
+
+        if all_leads:
+            await db.leads.insert_many(all_leads)
+
+        await db.scrape_jobs.update_one(
+            {"id": job_id},
+            {"$set": {"status": "completed", "total_leads": len(all_leads), "progress": 100, "current_location": None}}
+        )
+        logger.info(f"Batch scrape {job_id} done: {len(all_leads)} leads across {total_locations} locations")
+
+    except Exception as e:
+        logger.error(f"Batch scrape {job_id} failed: {e}")
+        await db.scrape_jobs.update_one(
+            {"id": job_id},
+            {"$set": {"status": "error", "error_message": str(e), "progress": 0}}
+        )
 
 
 # ========================================================

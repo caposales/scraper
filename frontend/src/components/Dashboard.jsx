@@ -59,6 +59,10 @@ export default function Dashboard() {
   const [showScheduleDialog, setShowScheduleDialog] = useState(false);
   const [schedFreq, setSchedFreq] = useState("weekly");
 
+  // Batch mode
+  const [batchMode, setBatchMode] = useState(false);
+  const [locations, setLocations] = useState([""]);
+
   const fetchJobs = useCallback(async () => {
     try {
       const res = await axios.get(`${API}/scrape/jobs`);
@@ -130,23 +134,61 @@ export default function Dashboard() {
   }, [selectedJobId, fetchJobs, fetchStats]);
 
   const startScrape = async () => {
-    if (!category.trim() || !location.trim()) {
-      toast.error("Enter both category and location");
+    if (!category.trim()) {
+      toast.error("Enter a category");
       return;
     }
-    setIsLoading(true);
-    try {
-      const res = await axios.post(`${API}/scrape`, {
-        category: category.trim(),
-        location: location.trim(),
-      });
-      setSelectedJobId(res.data.id);
-      toast.success("Scrape started");
-      fetchJobs();
-    } catch (e) {
-      toast.error(e.response?.data?.detail || "Failed to start scrape");
+    if (batchMode) {
+      const validLocs = locations.filter(l => l.trim());
+      if (validLocs.length === 0) {
+        toast.error("Add at least one location");
+        return;
+      }
+      setIsLoading(true);
+      try {
+        const res = await axios.post(`${API}/scrape/batch`, {
+          category: category.trim(),
+          locations: validLocs.map(l => l.trim()),
+        });
+        setSelectedJobId(res.data.id);
+        toast.success(`Batch scrape started: ${validLocs.length} locations`);
+        fetchJobs();
+      } catch (e) {
+        toast.error(e.response?.data?.detail || "Failed to start batch scrape");
+      }
+      setIsLoading(false);
+    } else {
+      if (!location.trim()) {
+        toast.error("Enter a location");
+        return;
+      }
+      setIsLoading(true);
+      try {
+        const res = await axios.post(`${API}/scrape`, {
+          category: category.trim(),
+          location: location.trim(),
+        });
+        setSelectedJobId(res.data.id);
+        toast.success("Scrape started");
+        fetchJobs();
+      } catch (e) {
+        toast.error(e.response?.data?.detail || "Failed to start scrape");
+      }
+      setIsLoading(false);
     }
-    setIsLoading(false);
+  };
+
+  const updateLeadStatus = async (leadId, newStatus) => {
+    try {
+      await axios.patch(`${API}/leads/${leadId}/status`, { status: newStatus });
+      // Refresh the job to get updated leads
+      if (selectedJobId) {
+        const res = await axios.get(`${API}/scrape/jobs/${selectedJobId}`);
+        setSelectedJob(res.data);
+      }
+    } catch (e) {
+      toast.error("Failed to update lead status");
+    }
   };
 
   const startEmailExtraction = async () => {
@@ -316,23 +358,80 @@ export default function Dashboard() {
             </div>
 
             <div>
-              <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-1 block">
-                Location
-              </label>
-              <div className="relative">
-                <MapPin
-                  size={14}
-                  className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
-                />
-                <Input
-                  data-testid="search-location-input"
-                  value={location}
-                  onChange={(e) => setLocation(e.target.value)}
-                  placeholder="e.g., Spokane, WA"
-                  className="pl-8 h-9 text-sm font-body"
-                  onKeyDown={(e) => e.key === "Enter" && startScrape()}
-                />
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
+                  {batchMode ? "Locations" : "Location"}
+                </label>
+                <button
+                  data-testid="batch-mode-toggle"
+                  onClick={() => {
+                    setBatchMode(!batchMode);
+                    if (!batchMode) setLocations([location || ""]);
+                    else setLocation(locations[0] || "");
+                  }}
+                  className={`text-[10px] font-mono px-1.5 py-0.5 border transition-colors ${
+                    batchMode
+                      ? "bg-primary text-primary-foreground border-primary"
+                      : "text-muted-foreground hover:border-foreground/30"
+                  }`}
+                >
+                  {batchMode ? "BATCH ON" : "MULTI-CITY"}
+                </button>
               </div>
+
+              {batchMode ? (
+                <div className="space-y-1.5">
+                  {locations.map((loc, i) => (
+                    <div key={i} className="flex gap-1">
+                      <div className="relative flex-1">
+                        <MapPin size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                        <Input
+                          data-testid={`batch-location-${i}`}
+                          value={loc}
+                          onChange={(e) => {
+                            const updated = [...locations];
+                            updated[i] = e.target.value;
+                            setLocations(updated);
+                          }}
+                          placeholder={`City ${i + 1}`}
+                          className="pl-8 h-8 text-xs font-body"
+                          onKeyDown={(e) => e.key === "Enter" && startScrape()}
+                        />
+                      </div>
+                      {locations.length > 1 && (
+                        <button
+                          data-testid={`remove-location-${i}`}
+                          onClick={() => setLocations(locations.filter((_, j) => j !== i))}
+                          className="p-1 text-muted-foreground hover:text-destructive"
+                        >
+                          <X size={14} />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {locations.length < 10 && (
+                    <button
+                      data-testid="add-location-btn"
+                      onClick={() => setLocations([...locations, ""])}
+                      className="text-[11px] text-primary hover:underline flex items-center gap-1 font-body"
+                    >
+                      <Plus size={12} />Add location
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="relative">
+                  <MapPin size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    data-testid="search-location-input"
+                    value={location}
+                    onChange={(e) => setLocation(e.target.value)}
+                    placeholder="e.g., Spokane, WA"
+                    className="pl-8 h-9 text-sm font-body"
+                    onKeyDown={(e) => e.key === "Enter" && startScrape()}
+                  />
+                </div>
+              )}
             </div>
 
             {/* Quick categories */}
@@ -663,7 +762,7 @@ export default function Dashboard() {
                     ))}
                   </div>
                 ) : (
-                  <LeadTable leads={leads} />
+                  <LeadTable leads={leads} onStatusChange={updateLeadStatus} />
                 )}
               </div>
             </div>
