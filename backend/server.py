@@ -880,91 +880,212 @@ async def run_scrape_job_places_api(job_id: str, category: str, location: str):
 
 
 # ========================================================
-# EMAIL EXTRACTION
+# EMAIL EXTRACTION (Multi-source, Playwright-powered)
 # ========================================================
 
 EMAIL_PATTERN = re.compile(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}')
-EXCLUDED_DOMAINS = [
+EXCLUDED_EMAIL_PARTS = [
     'example.com', 'wixpress.com', 'sentry.io', 'wordpress.com',
     'w3.org', 'schema.org', 'googleapis.com', 'google.com',
-    'facebook.com', 'twitter.com', 'instagram.com',
+    'facebook.com', 'twitter.com', 'instagram.com', 'linkedin.com',
+    'sentry-next', 'webpack', '.png', '.jpg', '.gif', '.svg', '.webp',
+    'cloudflare', 'gstatic.com', 'youtube.com', 'yelp.com', 'angi.com',
 ]
 
 
-async def crawl_website_for_email(url: str) -> Optional[str]:
+def extract_emails_from_text(text):
+    """Extract valid email addresses from text, filtering junk."""
+    raw = EMAIL_PATTERN.findall(text)
+    valid = set()
+    for email in raw:
+        el = email.lower().strip()
+        if len(el) > 6 and not any(x in el for x in EXCLUDED_EMAIL_PARTS):
+            valid.add(el)
+    return list(valid)
+
+
+async def find_email_from_website(page, url):
+    """Use Playwright to visit a website and extract emails (handles JS-rendered sites)."""
     if not url:
         return None
     if not url.startswith('http'):
         url = 'http://' + url
 
-    pages = [url, url.rstrip('/') + '/contact', url.rstrip('/') + '/contact-us',
-             url.rstrip('/') + '/about', url.rstrip('/') + '/about-us']
+    paths = ['', '/contact', '/contact-us', '/about', '/about-us']
+    base = url.rstrip('/')
 
-    found_emails = set()
-    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, verify=False) as http:
-        for page_url in pages:
-            try:
-                resp = await http.get(page_url, headers={"User-Agent": USER_AGENT})
-                if resp.status_code != 200:
-                    continue
-                soup = BeautifulSoup(resp.text, 'html.parser')
-                for tag in soup(["script", "style", "noscript"]):
-                    tag.decompose()
+    for path in paths:
+        try:
+            await page.goto(base + path, wait_until='domcontentloaded', timeout=10000)
+            await page.wait_for_timeout(1500)
 
-                text = soup.get_text(separator=' ')
-                emails = EMAIL_PATTERN.findall(text)
+            emails = await page.evaluate('''
+                () => {
+                    const results = [];
+                    const pattern = /[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}/g;
 
-                for link in soup.find_all('a', href=True):
-                    if link['href'].startswith('mailto:'):
-                        email = link['href'].replace('mailto:', '').split('?')[0].strip()
-                        if EMAIL_PATTERN.match(email):
-                            emails.append(email)
+                    // Check mailto links first (most reliable)
+                    document.querySelectorAll('a[href^="mailto:"]').forEach(a => {
+                        const email = a.href.replace('mailto:', '').split('?')[0].trim();
+                        if (email) results.push(email);
+                    });
 
-                for email in emails:
-                    el = email.lower()
-                    if not any(d in el for d in EXCLUDED_DOMAINS) and not el.endswith(('.png', '.jpg', '.gif', '.svg')):
-                        found_emails.add(el)
+                    // Check visible text
+                    const body = document.body?.innerText || '';
+                    const found = body.match(pattern) || [];
+                    results.push(...found);
 
-                if found_emails:
-                    break
-            except Exception:
-                continue
-            await asyncio.sleep(0.3)
+                    // Check meta tags
+                    document.querySelectorAll('meta').forEach(m => {
+                        const content = m.getAttribute('content') || '';
+                        const fm = content.match(pattern) || [];
+                        results.push(...fm);
+                    });
 
-    return list(found_emails)[0] if found_emails else None
+                    return results;
+                }
+            ''')
+
+            valid = extract_emails_from_text(' '.join(emails))
+            if valid:
+                return valid[0]
+        except Exception:
+            continue
+
+    return None
+
+
+async def find_email_from_google_search(page, name, location):
+    """Search Google for a business email using common queries."""
+    queries = [
+        f'"{name}" {location} email contact',
+        f'"{name}" {location} @',
+    ]
+
+    for query in queries:
+        try:
+            await page.goto(f'https://www.google.com/search?q={quote(query)}', wait_until='domcontentloaded')
+            await page.wait_for_timeout(2000)
+
+            emails = await page.evaluate('''
+                () => {
+                    const pattern = /[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}/g;
+                    const text = document.body.innerText || '';
+                    return text.match(pattern) || [];
+                }
+            ''')
+
+            valid = extract_emails_from_text(' '.join(emails))
+            if valid:
+                return valid[0]
+        except Exception:
+            continue
+
+    return None
+
+
+async def find_email_from_yelp(page, name, location):
+    """Search Yelp for a business email."""
+    try:
+        query = f"{name} {location}"
+        await page.goto(f'https://www.yelp.com/search?find_desc={quote(query)}', wait_until='domcontentloaded')
+        await page.wait_for_timeout(2000)
+
+        # Click first result
+        first_link = page.locator('a[href*="/biz/"]').first
+        if await first_link.is_visible(timeout=3000):
+            href = await first_link.get_attribute('href')
+            if href and '/biz/' in href:
+                if not href.startswith('http'):
+                    href = 'https://www.yelp.com' + href
+                await page.goto(href, wait_until='domcontentloaded')
+                await page.wait_for_timeout(2000)
+
+                emails = await page.evaluate('''
+                    () => {
+                        const pattern = /[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}/g;
+                        const text = document.body.innerText || '';
+                        return text.match(pattern) || [];
+                    }
+                ''')
+
+                valid = extract_emails_from_text(' '.join(emails))
+                if valid:
+                    return valid[0]
+    except Exception:
+        pass
+
+    return None
 
 
 async def run_email_extraction(job_id: str):
+    """Extract emails using Playwright: website crawl → Google search → Yelp."""
     try:
         await db.scrape_jobs.update_one(
             {"id": job_id}, {"$set": {"status": "extracting_emails", "progress": 0}}
         )
-        leads = await db.leads.find({"job_id": job_id}, {"_id": 0, "id": 1, "website": 1}).to_list(None)
+        leads = await db.leads.find(
+            {"job_id": job_id},
+            {"_id": 0, "id": 1, "name": 1, "website": 1, "address": 1}
+        ).to_list(None)
+
         total = len(leads)
         emails_found = 0
 
-        for idx, lead in enumerate(leads):
-            website = lead.get("website")
-            if not website:
-                await db.leads.update_one({"id": lead["id"]}, {"$set": {"email_status": "no_website"}})
-            else:
-                try:
-                    email = await crawl_website_for_email(website)
-                    if email:
-                        await db.leads.update_one({"id": lead["id"]}, {"$set": {"email": email, "email_status": "found"}})
-                        emails_found += 1
-                    else:
-                        await db.leads.update_one({"id": lead["id"]}, {"$set": {"email_status": "not_found"}})
-                except Exception:
-                    await db.leads.update_one({"id": lead["id"]}, {"$set": {"email_status": "error"}})
+        # Get the job's location for search context
+        job = await db.scrape_jobs.find_one({"id": job_id}, {"_id": 0, "location": 1})
+        location = job.get("location", "") if job else ""
 
-            progress = int(((idx + 1) / max(total, 1)) * 100)
-            await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"progress": progress, "emails_found": emails_found}})
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=BROWSER_ARGS)
+            context = await browser.new_context(user_agent=USER_AGENT, viewport={'width': 1920, 'height': 1080}, locale='en-US')
+            page = await context.new_page()
+            page.set_default_timeout(12000)
+
+            for idx, lead in enumerate(leads):
+                email = None
+                website = lead.get("website", "")
+                name = lead.get("name", "")
+                lead_location = lead.get("address") or location
+
+                # Source 1: Crawl their website (if they have one)
+                if website:
+                    email = await find_email_from_website(page, website)
+
+                # Source 2: Google search for their email
+                if not email and name:
+                    email = await find_email_from_google_search(page, name, lead_location)
+
+                # Source 3: Check Yelp
+                if not email and name:
+                    email = await find_email_from_yelp(page, name, lead_location)
+
+                if email:
+                    await db.leads.update_one(
+                        {"id": lead["id"]},
+                        {"$set": {"email": email, "email_status": "found"}}
+                    )
+                    emails_found += 1
+                    logger.info(f"Email found for {name}: {email}")
+                else:
+                    status = "no_website" if not website else "not_found"
+                    await db.leads.update_one(
+                        {"id": lead["id"]},
+                        {"$set": {"email_status": status}}
+                    )
+
+                progress = int(((idx + 1) / max(total, 1)) * 100)
+                await db.scrape_jobs.update_one(
+                    {"id": job_id},
+                    {"$set": {"progress": progress, "emails_found": emails_found}}
+                )
+
+            await browser.close()
 
         await db.scrape_jobs.update_one(
             {"id": job_id}, {"$set": {"status": "completed", "progress": 100, "emails_found": emails_found}}
         )
-        logger.info(f"Email extraction {job_id}: {emails_found} found")
+        logger.info(f"Email extraction {job_id}: {emails_found} found out of {total}")
     except Exception as e:
         logger.error(f"Email extraction {job_id} failed: {e}")
         await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"status": "error", "error_message": str(e)}})
