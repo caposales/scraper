@@ -23,6 +23,8 @@ class LeadHunterAPITester:
                 response = requests.get(url, headers=headers, params=params, timeout=30)
             elif method == 'POST':
                 response = requests.post(url, json=data, headers=headers, timeout=30)
+            elif method == 'PUT':
+                response = requests.put(url, json=data, headers=headers, timeout=30)
             elif method == 'DELETE':
                 response = requests.delete(url, headers=headers, timeout=30)
 
@@ -222,6 +224,66 @@ class LeadHunterAPITester:
         )
         return success
 
+    def test_create_schedule(self):
+        """Test POST /api/schedules endpoint - create new schedule"""
+        test_data = {
+            "category": "Test HVAC",
+            "location": "Test Portland, OR",
+            "frequency": "weekly"
+        }
+        
+        success, response = self.run_test(
+            "Create Schedule - Test schedule creation",
+            "POST",
+            "schedules",
+            200,
+            data=test_data
+        )
+        
+        if success:
+            schedule_id = response.get('id')
+            print(f"   Created schedule ID: {schedule_id}")
+            print(f"   Frequency: {response.get('frequency')}")
+            print(f"   Enabled: {response.get('enabled')}")
+            return schedule_id
+        return None
+
+    def test_list_schedules(self):
+        """Test GET /api/schedules endpoint"""
+        success, response = self.run_test(
+            "Schedules - List all schedules",
+            "GET",
+            "schedules",
+            200
+        )
+        if success and isinstance(response, list):
+            print(f"   Found {len(response)} schedules")
+            return response
+        return []
+
+    def test_update_schedule(self, schedule_id, enabled):
+        """Test PUT /api/schedules/{id} endpoint"""
+        test_data = {"enabled": enabled}
+        
+        success, response = self.run_test(
+            f"Update Schedule - Toggle enabled to {enabled}",
+            "PUT",
+            f"schedules/{schedule_id}",
+            200,
+            data=test_data
+        )
+        return success
+
+    def test_delete_schedule(self, schedule_id):
+        """Test DELETE /api/schedules/{id} endpoint"""
+        success, response = self.run_test(
+            f"Delete Schedule - Remove schedule {schedule_id[:8]}...",
+            "DELETE",
+            f"schedules/{schedule_id}",
+            200
+        )
+        return success
+
 def main():
     print("🚀 Starting LeadHunter API Tests")
     print("=" * 50)
@@ -286,9 +348,28 @@ def main():
         # Test job details for new job
         tester.test_job_details(new_job_id)
         
-        # Clean up - delete the test job
+    # Clean up - delete the test job
         print("\n🧹 Cleaning up test job")
         tester.test_delete_job(new_job_id)
+    
+    # Test schedule management
+    print("\n📅 Testing Schedule Management")
+    print("-" * 30)
+    
+    # List existing schedules
+    schedules = tester.test_list_schedules()
+    
+    # Create a new test schedule
+    new_schedule_id = tester.test_create_schedule()
+    
+    if new_schedule_id:
+        # Test schedule toggle (disable then enable)
+        tester.test_update_schedule(new_schedule_id, False)
+        tester.test_update_schedule(new_schedule_id, True)
+        
+        # Clean up - delete the test schedule
+        print("\n🧹 Cleaning up test schedule")
+        tester.test_delete_schedule(new_schedule_id)
     
     # Print final results
     print("\n" + "=" * 50)

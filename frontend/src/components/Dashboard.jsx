@@ -6,30 +6,20 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+} from "@/components/ui/select";
+import {
+  Tooltip, TooltipContent, TooltipProvider, TooltipTrigger,
 } from "@/components/ui/tooltip";
 import {
-  Search,
-  MapPin,
-  Download,
-  Mail,
-  Trash2,
-  Globe,
-  Loader2,
-  AlertCircle,
-  Users,
-  AtSign,
-  Target,
-  Menu,
-  X,
-  ChevronRight,
-  MessageSquareWarning,
-  BarChart3,
-  Plus,
+  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
+} from "@/components/ui/dialog";
+import {
+  Search, MapPin, Download, Mail, Trash2, Globe, Loader2, AlertCircle,
+  Users, AtSign, Target, Menu, X, ChevronRight, MessageSquareWarning,
+  BarChart3, Plus, Clock, CalendarClock, Pause, Play,
 } from "lucide-react";
 import LeadTable from "@/components/LeadTable";
 
@@ -64,6 +54,11 @@ export default function Dashboard() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [googlePlacesConfigured, setGooglePlacesConfigured] = useState(false);
 
+  // Schedules
+  const [schedules, setSchedules] = useState([]);
+  const [showScheduleDialog, setShowScheduleDialog] = useState(false);
+  const [schedFreq, setSchedFreq] = useState("weekly");
+
   const fetchJobs = useCallback(async () => {
     try {
       const res = await axios.get(`${API}/scrape/jobs`);
@@ -94,7 +89,15 @@ export default function Dashboard() {
     checkConfig();
     fetchJobs();
     fetchStats();
+    fetchSchedules();
   }, [fetchJobs, fetchStats]);
+
+  const fetchSchedules = async () => {
+    try {
+      const res = await axios.get(`${API}/schedules`);
+      setSchedules(res.data);
+    } catch (e) { console.error(e); }
+  };
 
   // Poll selected job
   useEffect(() => {
@@ -207,6 +210,40 @@ export default function Dashboard() {
     }
   };
 
+  const createSchedule = async () => {
+    if (!category.trim() || !location.trim()) {
+      toast.error("Enter both category and location first");
+      return;
+    }
+    try {
+      await axios.post(`${API}/schedules`, {
+        category: category.trim(),
+        location: location.trim(),
+        frequency: schedFreq,
+      });
+      toast.success(`Scheduled ${schedFreq} scrape`);
+      setShowScheduleDialog(false);
+      fetchSchedules();
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Failed to create schedule");
+    }
+  };
+
+  const toggleSchedule = async (id, enabled) => {
+    try {
+      await axios.put(`${API}/schedules/${id}`, { enabled });
+      fetchSchedules();
+    } catch (e) { toast.error("Failed to update schedule"); }
+  };
+
+  const deleteSchedule = async (id) => {
+    try {
+      await axios.delete(`${API}/schedules/${id}`);
+      fetchSchedules();
+      toast.success("Schedule deleted");
+    } catch (e) { toast.error("Failed to delete schedule"); }
+  };
+
   const isJobActive = selectedJob && !["completed", "error"].includes(selectedJob.status);
   const leads = selectedJob?.leads || [];
 
@@ -316,19 +353,34 @@ export default function Dashboard() {
               ))}
             </div>
 
-            <Button
-              data-testid="start-scrape-btn"
-              onClick={startScrape}
-              disabled={isLoading}
-              className="w-full h-9 font-body text-sm rounded-sm"
-            >
-              {isLoading ? (
-                <Loader2 size={14} className="animate-spin mr-2" />
-              ) : (
-                <Plus size={14} className="mr-2" />
-              )}
-              {isLoading ? "Starting..." : "Start Scrape"}
-            </Button>
+            <div className="flex gap-2">
+              <Button
+                data-testid="start-scrape-btn"
+                onClick={startScrape}
+                disabled={isLoading}
+                className="flex-1 h-9 font-body text-sm rounded-sm"
+              >
+                {isLoading ? (
+                  <Loader2 size={14} className="animate-spin mr-2" />
+                ) : (
+                  <Plus size={14} className="mr-2" />
+                )}
+                {isLoading ? "Starting..." : "Start Scrape"}
+              </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    data-testid="open-schedule-btn"
+                    variant="outline"
+                    onClick={() => setShowScheduleDialog(true)}
+                    className="h-9 px-2.5 rounded-sm"
+                  >
+                    <CalendarClock size={16} />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Schedule recurring scrape</TooltipContent>
+              </Tooltip>
+            </div>
 
             {googlePlacesConfigured ? (
               <div className="flex items-start gap-2 p-2 border border-emerald-200 bg-emerald-50 text-xs text-emerald-700">
@@ -342,6 +394,48 @@ export default function Dashboard() {
               </div>
             )}
           </div>
+
+          {/* Active Schedules */}
+          {schedules.length > 0 && (
+            <div className="border-b">
+              <div className="p-3 border-b">
+                <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
+                  Schedules ({schedules.length})
+                </span>
+              </div>
+              {schedules.map((s) => (
+                <div key={s.id} className="group flex items-center gap-2 px-3 py-2 border-b" data-testid={`schedule-item-${s.id}`}>
+                  <Switch
+                    data-testid={`schedule-toggle-${s.id}`}
+                    checked={s.enabled}
+                    onCheckedChange={(checked) => toggleSchedule(s.id, checked)}
+                    className="scale-75"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-xs font-medium truncate">{s.category}</div>
+                    <div className="text-[10px] text-muted-foreground truncate flex items-center gap-1">
+                      <MapPin size={8} />{s.location}
+                    </div>
+                    <div className="text-[10px] font-mono text-muted-foreground flex items-center gap-1">
+                      <Clock size={8} />{s.frequency}
+                      {s.enabled ? (
+                        <span className="text-emerald-600"> &middot; active</span>
+                      ) : (
+                        <span className="text-muted-foreground"> &middot; paused</span>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    data-testid={`delete-schedule-${s.id}`}
+                    onClick={() => deleteSchedule(s.id)}
+                    className="opacity-0 group-hover:opacity-100 p-1 hover:text-destructive transition-all"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* Job History */}
           <div className="flex-1 overflow-y-auto">
@@ -576,6 +670,47 @@ export default function Dashboard() {
           )}
         </main>
       </div>
+
+      {/* Schedule Dialog */}
+      <Dialog open={showScheduleDialog} onOpenChange={setShowScheduleDialog}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="font-heading">Schedule Recurring Scrape</DialogTitle>
+            <DialogDescription>
+              Set up automatic scraping on a schedule. Make sure you have a category and location filled in.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            <div>
+              <label className="text-xs font-medium text-muted-foreground mb-1 block">Category</label>
+              <Input value={category} onChange={(e) => setCategory(e.target.value)} placeholder="e.g., Dentists" className="h-8 text-sm" data-testid="schedule-category-input" />
+            </div>
+            <div>
+              <label className="text-xs font-medium text-muted-foreground mb-1 block">Location</label>
+              <Input value={location} onChange={(e) => setLocation(e.target.value)} placeholder="e.g., Spokane, WA" className="h-8 text-sm" data-testid="schedule-location-input" />
+            </div>
+            <div>
+              <label className="text-xs font-medium text-muted-foreground mb-1 block">Frequency</label>
+              <Select value={schedFreq} onValueChange={setSchedFreq}>
+                <SelectTrigger className="h-8 text-sm" data-testid="schedule-freq-select">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="daily">Daily</SelectItem>
+                  <SelectItem value="weekly">Weekly</SelectItem>
+                  <SelectItem value="monthly">Monthly</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setShowScheduleDialog(false)} className="text-sm h-8">Cancel</Button>
+            <Button onClick={createSchedule} className="text-sm h-8" data-testid="create-schedule-btn">
+              <CalendarClock size={14} className="mr-1.5" />Create Schedule
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </TooltipProvider>
   );
 }

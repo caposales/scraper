@@ -4,7 +4,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from starlette.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from pathlib import Path
 from bs4 import BeautifulSoup
@@ -50,6 +50,16 @@ USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 class ScrapeRequest(BaseModel):
     category: str
     location: str
+
+
+class ScheduleRequest(BaseModel):
+    category: str
+    location: str
+    frequency: str  # daily, weekly, monthly
+
+
+class ScheduleToggle(BaseModel):
+    enabled: bool
 
 
 # --- Pain Point Detection ---
@@ -966,6 +976,102 @@ async def get_stats():
     }
 
 
+# ========================================================
+# SCHEDULED JOBS
+# ========================================================
+
+def calculate_next_run(frequency: str, from_time=None):
+    base = from_time or datetime.now(timezone.utc)
+    if frequency == "weekly":
+        return (base + timedelta(weeks=1)).isoformat()
+    elif frequency == "monthly":
+        return (base + timedelta(days=30)).isoformat()
+    return (base + timedelta(days=1)).isoformat()
+
+
+@api_router.post("/schedules")
+async def create_schedule(req: ScheduleRequest):
+    if req.frequency not in ("daily", "weekly", "monthly"):
+        raise HTTPException(status_code=400, detail="Frequency must be daily, weekly, or monthly")
+    schedule = {
+        "id": str(uuid.uuid4()),
+        "category": req.category,
+        "location": req.location,
+        "frequency": req.frequency,
+        "enabled": True,
+        "next_run": calculate_next_run(req.frequency),
+        "last_run": None,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.scheduled_jobs.insert_one(schedule)
+    schedule.pop("_id", None)
+    return schedule
+
+
+@api_router.get("/schedules")
+async def get_schedules():
+    return await db.scheduled_jobs.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
+
+
+@api_router.put("/schedules/{schedule_id}")
+async def update_schedule(schedule_id: str, body: ScheduleToggle):
+    result = await db.scheduled_jobs.update_one(
+        {"id": schedule_id},
+        {"$set": {"enabled": body.enabled}}
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    return {"status": "updated"}
+
+
+@api_router.delete("/schedules/{schedule_id}")
+async def delete_schedule(schedule_id: str):
+    result = await db.scheduled_jobs.delete_one({"id": schedule_id})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    return {"status": "deleted"}
+
+
+async def scheduler_loop():
+    """Background loop that checks for due scheduled jobs every 60 seconds."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            due = await db.scheduled_jobs.find(
+                {"enabled": True, "next_run": {"$lte": now}}, {"_id": 0}
+            ).to_list(None)
+
+            for schedule in due:
+                job_id = str(uuid.uuid4())
+                job = {
+                    "id": job_id,
+                    "category": schedule["category"],
+                    "location": schedule["location"],
+                    "status": "pending",
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "total_leads": 0,
+                    "emails_found": 0,
+                    "progress": 0,
+                    "error_message": None,
+                }
+                await db.scrape_jobs.insert_one(job)
+
+                if GOOGLE_PLACES_KEY:
+                    asyncio.create_task(run_scrape_job_places_api(job_id, schedule["category"], schedule["location"]))
+                else:
+                    asyncio.create_task(run_scrape_job(job_id, schedule["category"], schedule["location"]))
+
+                next_run = calculate_next_run(schedule["frequency"])
+                await db.scheduled_jobs.update_one(
+                    {"id": schedule["id"]},
+                    {"$set": {"next_run": next_run, "last_run": now}}
+                )
+                logger.info(f"Scheduled job triggered: {schedule['category']} in {schedule['location']}")
+        except Exception as e:
+            logger.error(f"Scheduler error: {e}")
+
+
 app.include_router(api_router)
 
 app.add_middleware(
@@ -975,6 +1081,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.on_event("startup")
+async def start_scheduler():
+    asyncio.create_task(scheduler_loop())
+    logger.info("Scheduler started")
 
 
 @app.on_event("shutdown")
