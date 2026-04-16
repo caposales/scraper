@@ -237,7 +237,16 @@ def analyze_review_text(reviews_list):
     sample_quotes = {}
     negative_count = 0
 
+    # Deduplicate reviews by text content
+    seen_texts = set()
+    unique_reviews = []
     for review in reviews_list:
+        text = (review.get("snippet") or review.get("text") or "").strip().lower()
+        if text and text not in seen_texts:
+            seen_texts.add(text)
+            unique_reviews.append(review)
+
+    for review in unique_reviews:
         rating = review.get("rating", 5)
         text = (review.get("snippet") or review.get("text") or "").lower()
 
@@ -247,21 +256,24 @@ def analyze_review_text(reviews_list):
         negative_count += 1
 
         for category, data in PAIN_POINT_CATEGORIES.items():
+            matched = False
             for pattern in data["patterns"]:
                 if pattern in text:
-                    if category not in pain_points:
-                        pain_points[category] = {
-                            "label": data["label"],
-                            "service": data["service"],
-                            "pitch_angle": data["pitch_angle"],
-                            "count": 0,
-                        }
-                        sample_quotes[category] = []
-                    pain_points[category]["count"] += 1
-                    if len(sample_quotes[category]) < 2:
-                        snippet = text[:250] + "..." if len(text) > 250 else text
-                        sample_quotes[category].append(snippet)
+                    matched = True
                     break
+            if matched:
+                if category not in pain_points:
+                    pain_points[category] = {
+                        "label": data["label"],
+                        "service": data["service"],
+                        "pitch_angle": data["pitch_angle"],
+                        "count": 0,
+                    }
+                    sample_quotes[category] = []
+                pain_points[category]["count"] += 1
+                snippet = text[:250] + "..." if len(text) > 250 else text
+                if len(sample_quotes[category]) < 2 and snippet not in sample_quotes[category]:
+                    sample_quotes[category].append(snippet)
 
     service_opportunities = []
     for cat, data in pain_points.items():
@@ -544,6 +556,72 @@ async def extract_reviews_from_page(page):
     ''')
 
 
+# --- Secondary Source Enrichment ---
+async def enrich_lead_from_google_search(page, name, location):
+    """Search Google for a business to find missing phone/website from Knowledge Panel, Yelp, etc."""
+    enriched = {"phone": "", "website": "", "rating": None, "review_count": None}
+
+    try:
+        query = f"{name} {location}"
+        search_url = f"https://www.google.com/search?q={quote(query)}"
+        await page.goto(search_url, wait_until='domcontentloaded')
+        await page.wait_for_timeout(2000)
+
+        enriched = await page.evaluate('''
+            () => {
+                const r = { phone: '', website: '', rating: null, review_count: null };
+
+                // Knowledge Panel phone
+                const allText = document.body.innerText;
+                const phoneMatch = allText.match(/\\(\\d{3}\\)\\s*\\d{3}[-.\\s]?\\d{4}/);
+                if (phoneMatch) r.phone = phoneMatch[0];
+
+                // Knowledge Panel website link
+                const links = document.querySelectorAll('a[href]');
+                for (const link of links) {
+                    const href = link.href || '';
+                    const text = (link.textContent || '').toLowerCase();
+                    if ((text.includes('website') || text.includes('site')) && !href.includes('google.com') && !href.includes('yelp.com') && href.startsWith('http')) {
+                        r.website = href;
+                        break;
+                    }
+                }
+
+                // Try to get rating from Knowledge Panel
+                const ratingEls = document.querySelectorAll('[role="img"]');
+                for (const el of ratingEls) {
+                    const label = el.getAttribute('aria-label') || '';
+                    const m = label.match(/([\\.\\d]+).*(?:out of|star)/i);
+                    if (m) { r.rating = parseFloat(m[1]); break; }
+                }
+
+                // Try review count
+                const spans = document.querySelectorAll('span, a');
+                for (const span of spans) {
+                    const t = span.textContent || '';
+                    const m = t.match(/([\\d,]+)\\s*(?:review|Google review)/i);
+                    if (m) { r.review_count = parseInt(m[1].replace(/,/g, '')); break; }
+                }
+
+                // Fallback: check Yelp/Angi links in results for phone
+                if (!r.phone) {
+                    const resultTexts = document.querySelectorAll('.VwiC3b, [data-sncf], [data-snf]');
+                    for (const el of resultTexts) {
+                        const t = el.textContent || '';
+                        const pm = t.match(/\\(\\d{3}\\)\\s*\\d{3}[-.\\s]?\\d{4}/);
+                        if (pm) { r.phone = pm[0]; break; }
+                    }
+                }
+
+                return r;
+            }
+        ''')
+    except Exception as e:
+        logger.warning(f"Enrichment search failed for {name}: {e}")
+
+    return enriched
+
+
 # --- Main Scrape Job ---
 async def run_scrape_job(job_id: str, category: str, location: str):
     try:
@@ -612,7 +690,7 @@ async def run_scrape_job(job_id: str, category: str, location: str):
                         await page.wait_for_timeout(2000)
                         details = await extract_place_details(page)
 
-                        results.append({
+                        result = {
                             'name': details.get('name') or listing.get('name', 'Unknown'),
                             'address': details.get('address', ''),
                             'phone': details.get('phone', ''),
@@ -620,10 +698,25 @@ async def run_scrape_job(job_id: str, category: str, location: str):
                             'rating': details.get('rating'),
                             'review_count': details.get('review_count'),
                             'place_url': listing['href'],
-                        })
+                        }
+
+                        # Enrich from Google Search if missing key data
+                        if not result['phone'] or not result['website']:
+                            enriched = await enrich_lead_from_google_search(
+                                page, result['name'], location
+                            )
+                            if not result['phone'] and enriched.get('phone'):
+                                result['phone'] = enriched['phone']
+                            if not result['website'] and enriched.get('website'):
+                                result['website'] = enriched['website']
+                            if not result['rating'] and enriched.get('rating'):
+                                result['rating'] = enriched['rating']
+                            if not result['review_count'] and enriched.get('review_count'):
+                                result['review_count'] = enriched['review_count']
+
+                        results.append(result)
                     except Exception as e:
                         logger.warning(f"Failed listing {idx}: {e}")
-                        # Still add basic data from feed
                         results.append({
                             'name': listing.get('name', 'Unknown'),
                             'address': '', 'phone': '', 'website': '',
@@ -1422,7 +1515,8 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
                                 await page.goto(listing['href'], wait_until='domcontentloaded')
                                 await page.wait_for_timeout(2000)
                                 details = await extract_place_details(page)
-                                results.append({
+
+                                result = {
                                     'name': details.get('name') or listing.get('name', 'Unknown'),
                                     'address': details.get('address', ''),
                                     'phone': details.get('phone', ''),
@@ -1430,7 +1524,22 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
                                     'rating': details.get('rating'),
                                     'review_count': details.get('review_count'),
                                     'place_url': listing['href'],
-                                })
+                                }
+
+                                if not result['phone'] or not result['website']:
+                                    enriched = await enrich_lead_from_google_search(
+                                        page, result['name'], location
+                                    )
+                                    if not result['phone'] and enriched.get('phone'):
+                                        result['phone'] = enriched['phone']
+                                    if not result['website'] and enriched.get('website'):
+                                        result['website'] = enriched['website']
+                                    if not result['rating'] and enriched.get('rating'):
+                                        result['rating'] = enriched['rating']
+                                    if not result['review_count'] and enriched.get('review_count'):
+                                        result['review_count'] = enriched['review_count']
+
+                                results.append(result)
                             except Exception:
                                 results.append({
                                     'name': listing.get('name', 'Unknown'),
