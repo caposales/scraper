@@ -1134,25 +1134,152 @@ async def send_outreach_email(lead_id: str, req: OutreachEmailRequest):
         }
         email_result = await asyncio.to_thread(resend.Emails.send, params)
 
-        # Auto-mark as contacted
+        email_id = email_result.get("id", "")
+
+        # Auto-mark as contacted + store tracking info
         await db.leads.update_one(
             {"id": lead_id},
             {"$set": {
                 "pipeline_status": "contacted",
                 "pipeline_updated_at": datetime.now(timezone.utc).isoformat(),
                 "pipeline_notes": f"Email sent to {req.recipient_email} on {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}",
-                "outreach_email_id": email_result.get("id", ""),
+                "outreach_email_id": email_id,
+                "email_tracking": {
+                    "status": "sent",
+                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                    "delivered_at": None,
+                    "opened_at": None,
+                    "clicked_at": None,
+                    "bounced": False,
+                    "open_count": 0,
+                    "click_count": 0,
+                    "recipient": req.recipient_email,
+                },
             }}
         )
 
+        # Store email-to-lead mapping for webhook lookups
+        await db.email_tracking.insert_one({
+            "email_id": email_id,
+            "lead_id": lead_id,
+            "recipient": req.recipient_email,
+            "sent_at": datetime.now(timezone.utc).isoformat(),
+        })
+
         return {
             "status": "sent",
-            "email_id": email_result.get("id"),
+            "email_id": email_id,
             "message": f"Email sent to {req.recipient_email}",
         }
     except Exception as e:
         logger.error(f"Email send failed for lead {lead_id}: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to send email: {str(e)}")
+
+
+# ========================================================
+# RESEND WEBHOOK - Email Open/Click/Bounce Tracking
+# ========================================================
+
+@api_router.post("/webhooks/resend")
+async def resend_webhook(request_data: dict):
+    """
+    Handle Resend webhook events for email tracking.
+    Events: email.sent, email.delivered, email.opened, email.clicked,
+            email.bounced, email.complained
+    Configure webhook URL in Resend dashboard:
+    https://<your-domain>/api/webhooks/resend
+    """
+    event_type = request_data.get("type", "")
+    data = request_data.get("data", {})
+    email_id = data.get("email_id", "")
+
+    if not email_id:
+        return {"status": "ignored", "reason": "no email_id"}
+
+    logger.info(f"Resend webhook: {event_type} for {email_id}")
+
+    # Find the lead associated with this email
+    tracking = await db.email_tracking.find_one({"email_id": email_id}, {"_id": 0})
+    if not tracking:
+        return {"status": "ignored", "reason": "email_id not found"}
+
+    lead_id = tracking["lead_id"]
+    now = datetime.now(timezone.utc).isoformat()
+
+    # Store the raw event
+    await db.email_events.insert_one({
+        "id": str(uuid.uuid4()),
+        "email_id": email_id,
+        "lead_id": lead_id,
+        "event_type": event_type,
+        "data": data,
+        "received_at": now,
+    })
+
+    # Update lead tracking based on event type
+    if event_type == "email.delivered":
+        await db.leads.update_one(
+            {"id": lead_id},
+            {"$set": {"email_tracking.status": "delivered", "email_tracking.delivered_at": now}}
+        )
+
+    elif event_type == "email.opened":
+        await db.leads.update_one(
+            {"id": lead_id},
+            {"$set": {"email_tracking.status": "opened", "email_tracking.opened_at": now},
+             "$inc": {"email_tracking.open_count": 1}}
+        )
+
+    elif event_type == "email.clicked":
+        await db.leads.update_one(
+            {"id": lead_id},
+            {"$set": {
+                "email_tracking.status": "clicked",
+                "email_tracking.clicked_at": now,
+            },
+             "$inc": {"email_tracking.click_count": 1}}
+        )
+        # Auto-mark as interested when they click a link
+        await db.leads.update_one(
+            {"id": lead_id, "pipeline_status": {"$in": ["new", "contacted"]}},
+            {"$set": {
+                "pipeline_status": "interested",
+                "pipeline_updated_at": now,
+                "pipeline_notes": f"Auto-marked interested: clicked email link on {now[:10]}",
+            }}
+        )
+        logger.info(f"Lead {lead_id} auto-marked as interested (email click)")
+
+    elif event_type == "email.bounced":
+        await db.leads.update_one(
+            {"id": lead_id},
+            {"$set": {"email_tracking.status": "bounced", "email_tracking.bounced": True}}
+        )
+
+    elif event_type == "email.complained":
+        await db.leads.update_one(
+            {"id": lead_id},
+            {"$set": {"email_tracking.status": "complained"}}
+        )
+
+    return {"status": "processed", "event": event_type, "lead_id": lead_id}
+
+
+@api_router.get("/leads/{lead_id}/tracking")
+async def get_lead_tracking(lead_id: str):
+    """Get email tracking events for a lead."""
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0, "email_tracking": 1, "outreach_email_id": 1})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    events = await db.email_events.find(
+        {"lead_id": lead_id}, {"_id": 0}
+    ).sort("received_at", -1).to_list(50)
+
+    return {
+        "tracking": lead.get("email_tracking"),
+        "events": events,
+    }
 
 
 @api_router.get("/scrape/jobs/{job_id}/csv")

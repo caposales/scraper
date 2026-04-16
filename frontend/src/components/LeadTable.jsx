@@ -19,6 +19,7 @@ import {
   ArrowUpDown, Star, ExternalLink, Phone, ChevronDown, ChevronRight,
   AlertTriangle, Lightbulb, Quote, Search, X, ChevronsLeft, ChevronsRight,
   ChevronLeft as PageLeft, ChevronRight as PageRight, Copy, Send, StickyNote, Loader2,
+  Eye, MousePointerClick, CheckCircle2, XCircle, MailCheck,
 } from "lucide-react";
 import axios from "axios";
 import { toast } from "sonner";
@@ -97,6 +98,68 @@ function PipelineSelect({ leadId, currentStatus, onStatusChange }) {
         ))}
       </SelectContent>
     </Select>
+  );
+}
+
+const TRACKING_STEPS = [
+  { key: "sent", label: "Sent", icon: MailCheck, field: "sent_at" },
+  { key: "delivered", label: "Delivered", icon: CheckCircle2, field: "delivered_at" },
+  { key: "opened", label: "Opened", icon: Eye, field: "opened_at" },
+  { key: "clicked", label: "Clicked", icon: MousePointerClick, field: "clicked_at" },
+];
+
+function EmailTracker({ tracking }) {
+  if (!tracking) return null;
+
+  const isBounced = tracking.bounced;
+
+  if (isBounced) {
+    return (
+      <div className="flex items-center gap-1.5 text-[10px] font-mono text-red-600">
+        <XCircle size={12} />
+        <span>Bounced</span>
+      </div>
+    );
+  }
+
+  const statusOrder = ["sent", "delivered", "opened", "clicked"];
+  const currentIdx = statusOrder.indexOf(tracking.status || "sent");
+
+  return (
+    <div className="space-y-1.5" data-testid="email-tracker">
+      <div className="flex items-center gap-1">
+        {TRACKING_STEPS.map((step, i) => {
+          const done = i <= currentIdx;
+          const Icon = step.icon;
+          const time = tracking[step.field];
+          return (
+            <Tooltip key={step.key}>
+              <TooltipTrigger asChild>
+                <div className={`flex items-center gap-0.5 ${i > 0 ? "ml-1" : ""}`}>
+                  {i > 0 && <div className={`w-3 h-[1px] ${done ? "bg-emerald-500" : "bg-border"}`} />}
+                  <div className={`flex items-center gap-0.5 text-[10px] font-mono px-1.5 py-0.5 border ${
+                    done ? "text-emerald-700 bg-emerald-50 border-emerald-200" : "text-muted-foreground bg-muted border-border"
+                  }`}>
+                    <Icon size={10} />
+                    {step.label}
+                  </div>
+                </div>
+              </TooltipTrigger>
+              <TooltipContent>
+                {done && time ? `${step.label}: ${new Date(time).toLocaleString()}` : `${step.label}: pending`}
+                {step.key === "opened" && tracking.open_count > 1 && ` (${tracking.open_count}x)`}
+                {step.key === "clicked" && tracking.click_count > 0 && ` (${tracking.click_count}x)`}
+              </TooltipContent>
+            </Tooltip>
+          );
+        })}
+      </div>
+      {tracking.open_count > 0 && (
+        <div className="text-[10px] text-emerald-600 font-mono">
+          Opened {tracking.open_count}x{tracking.click_count > 0 && `, clicked ${tracking.click_count}x`}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -438,6 +501,13 @@ export default function LeadTable({ leads, onStatusChange }) {
                                   {lead.email ? "Send Outreach Email" : "No email - extract first"}
                                 </Button>
                               </div>
+                              {/* Email Tracking */}
+                              {lead.email_tracking && (
+                                <div className="mt-3">
+                                  <h4 className="text-xs font-heading font-semibold uppercase tracking-wider text-muted-foreground mb-1.5 flex items-center gap-1"><MailCheck size={11} />Email Tracking</h4>
+                                  <EmailTracker tracking={lead.email_tracking} />
+                                </div>
+                              )}
                             </div>
                             {/* Sales Intel */}
                             <div className="lg:col-span-2">

@@ -501,6 +501,271 @@ class LeadHunterAPITester:
         
         return success
 
+    def test_webhook_resend_delivered(self, email_id, lead_id):
+        """Test POST /api/webhooks/resend for email.delivered event"""
+        webhook_data = {
+            "type": "email.delivered",
+            "data": {
+                "email_id": email_id,
+                "to": ["test@example.com"],
+                "subject": "Test Email",
+                "delivered_at": "2024-01-01T12:00:00Z"
+            }
+        }
+        
+        success, response = self.run_test(
+            "Webhook - Email delivered event",
+            "POST",
+            "webhooks/resend",
+            200,
+            data=webhook_data
+        )
+        
+        if success:
+            status = response.get('status', '')
+            event = response.get('event', '')
+            returned_lead_id = response.get('lead_id', '')
+            print(f"   Status: {status}")
+            print(f"   Event: {event}")
+            print(f"   Lead ID: {returned_lead_id}")
+            
+            return status == "processed" and event == "email.delivered"
+        
+        return False
+
+    def test_webhook_resend_opened(self, email_id, lead_id):
+        """Test POST /api/webhooks/resend for email.opened event"""
+        webhook_data = {
+            "type": "email.opened",
+            "data": {
+                "email_id": email_id,
+                "to": ["test@example.com"],
+                "subject": "Test Email",
+                "opened_at": "2024-01-01T12:05:00Z"
+            }
+        }
+        
+        success, response = self.run_test(
+            "Webhook - Email opened event",
+            "POST",
+            "webhooks/resend",
+            200,
+            data=webhook_data
+        )
+        
+        if success:
+            status = response.get('status', '')
+            event = response.get('event', '')
+            returned_lead_id = response.get('lead_id', '')
+            print(f"   Status: {status}")
+            print(f"   Event: {event}")
+            print(f"   Lead ID: {returned_lead_id}")
+            
+            return status == "processed" and event == "email.opened"
+        
+        return False
+
+    def test_webhook_resend_clicked(self, email_id, lead_id):
+        """Test POST /api/webhooks/resend for email.clicked event and auto-mark as interested"""
+        webhook_data = {
+            "type": "email.clicked",
+            "data": {
+                "email_id": email_id,
+                "to": ["test@example.com"],
+                "subject": "Test Email",
+                "clicked_at": "2024-01-01T12:10:00Z",
+                "link": "https://example.com"
+            }
+        }
+        
+        success, response = self.run_test(
+            "Webhook - Email clicked event (auto-mark interested)",
+            "POST",
+            "webhooks/resend",
+            200,
+            data=webhook_data
+        )
+        
+        if success:
+            status = response.get('status', '')
+            event = response.get('event', '')
+            returned_lead_id = response.get('lead_id', '')
+            print(f"   Status: {status}")
+            print(f"   Event: {event}")
+            print(f"   Lead ID: {returned_lead_id}")
+            
+            return status == "processed" and event == "email.clicked"
+        
+        return False
+
+    def test_webhook_resend_bounced(self, email_id, lead_id):
+        """Test POST /api/webhooks/resend for email.bounced event"""
+        webhook_data = {
+            "type": "email.bounced",
+            "data": {
+                "email_id": email_id,
+                "to": ["test@example.com"],
+                "subject": "Test Email",
+                "bounced_at": "2024-01-01T12:15:00Z",
+                "bounce_type": "hard"
+            }
+        }
+        
+        success, response = self.run_test(
+            "Webhook - Email bounced event",
+            "POST",
+            "webhooks/resend",
+            200,
+            data=webhook_data
+        )
+        
+        if success:
+            status = response.get('status', '')
+            event = response.get('event', '')
+            returned_lead_id = response.get('lead_id', '')
+            print(f"   Status: {status}")
+            print(f"   Event: {event}")
+            print(f"   Lead ID: {returned_lead_id}")
+            
+            return status == "processed" and event == "email.bounced"
+        
+        return False
+
+    def test_webhook_unknown_email_id(self):
+        """Test POST /api/webhooks/resend ignores unknown email_ids gracefully"""
+        webhook_data = {
+            "type": "email.delivered",
+            "data": {
+                "email_id": "unknown-email-id-12345",
+                "to": ["test@example.com"],
+                "subject": "Test Email"
+            }
+        }
+        
+        success, response = self.run_test(
+            "Webhook - Unknown email ID (graceful ignore)",
+            "POST",
+            "webhooks/resend",
+            200,
+            data=webhook_data
+        )
+        
+        if success:
+            status = response.get('status', '')
+            reason = response.get('reason', '')
+            print(f"   Status: {status}")
+            print(f"   Reason: {reason}")
+            
+            return status == "ignored" and "not found" in reason
+        
+        return False
+
+    def test_webhook_no_email_id(self):
+        """Test POST /api/webhooks/resend handles missing email_id"""
+        webhook_data = {
+            "type": "email.delivered",
+            "data": {
+                "to": ["test@example.com"],
+                "subject": "Test Email"
+            }
+        }
+        
+        success, response = self.run_test(
+            "Webhook - Missing email ID",
+            "POST",
+            "webhooks/resend",
+            200,
+            data=webhook_data
+        )
+        
+        if success:
+            status = response.get('status', '')
+            reason = response.get('reason', '')
+            print(f"   Status: {status}")
+            print(f"   Reason: {reason}")
+            
+            return status == "ignored" and "no email_id" in reason
+        
+        return False
+
+    def test_lead_tracking_data(self, lead_id):
+        """Test GET /api/leads/{id}/tracking returns tracking data and event history"""
+        success, response = self.run_test(
+            f"Lead Tracking - Get tracking data for lead",
+            "GET",
+            f"leads/{lead_id}/tracking",
+            200
+        )
+        
+        if success:
+            tracking = response.get('tracking', {})
+            events = response.get('events', [])
+            
+            print(f"   Tracking status: {tracking.get('status', 'none')}")
+            print(f"   Open count: {tracking.get('open_count', 0)}")
+            print(f"   Click count: {tracking.get('click_count', 0)}")
+            print(f"   Events count: {len(events)}")
+            
+            # Validate tracking structure
+            if tracking:
+                required_fields = ['status', 'sent_at', 'open_count', 'click_count', 'bounced']
+                for field in required_fields:
+                    if field not in tracking:
+                        print(f"   ❌ Missing tracking field: {field}")
+                        return False
+            
+            # Validate events structure
+            for event in events:
+                required_event_fields = ['email_id', 'lead_id', 'event_type', 'received_at']
+                for field in required_event_fields:
+                    if field not in event:
+                        print(f"   ❌ Missing event field: {field}")
+                        return False
+            
+            return True
+        
+        return False
+
+    def test_send_email_creates_tracking(self, lead_id, email_data):
+        """Test that sending email creates email_tracking object and document"""
+        # First send an email
+        test_data = {
+            "lead_id": lead_id,
+            "recipient_email": "onboarding@resend.dev",  # Use verified test email
+            "subject": email_data.get('subject', 'Test Subject'),
+            "body_html": email_data.get('body_html', '<p>Test email body</p>')
+        }
+        
+        success, response = self.run_test(
+            f"Send Email - Verify tracking creation",
+            "POST",
+            f"leads/{lead_id}/send-email",
+            200,
+            data=test_data
+        )
+        
+        if success:
+            email_id = response.get('email_id', '')
+            print(f"   Email ID: {email_id}")
+            
+            # Now check if tracking data was created
+            tracking_success, tracking_response = self.run_test(
+                f"Lead Tracking - Verify tracking created after send",
+                "GET",
+                f"leads/{lead_id}/tracking",
+                200
+            )
+            
+            if tracking_success:
+                tracking = tracking_response.get('tracking', {})
+                if tracking and tracking.get('status') == 'sent':
+                    print(f"   ✅ Email tracking created with status: {tracking.get('status')}")
+                    return True, email_id
+                else:
+                    print(f"   ❌ Email tracking not created or wrong status: {tracking.get('status')}")
+            
+        return False, None
+
     def test_duplicate_detection_logic(self, job_data):
         """Test duplicate detection by checking leads in job data"""
         leads = job_data.get('leads', [])
@@ -683,6 +948,8 @@ def main():
     print("\n📧 Testing Email Outreach Features")
     print("-" * 30)
     
+    email_id_for_webhook_testing = None
+    
     if test_lead_with_email and resend_configured:
         lead_id = test_lead_with_email.get('id')
         
@@ -690,8 +957,13 @@ def main():
         email_success, email_data = tester.test_generate_email(lead_id)
         
         if email_success:
-            # Test email sending (only if Resend is configured)
-            tester.test_send_email(lead_id, email_data)
+            # Test email sending and tracking creation
+            tracking_success, email_id = tester.test_send_email_creates_tracking(lead_id, email_data)
+            if tracking_success:
+                email_id_for_webhook_testing = email_id
+                
+            # Test lead tracking endpoint
+            tester.test_lead_tracking_data(lead_id)
     elif not test_lead_with_email:
         print("⚠️  No leads with email found for outreach testing")
     elif not resend_configured:
@@ -709,6 +981,32 @@ def main():
         f"leads/{fake_lead_id}/generate-email",
         404
     )
+    
+    # Test webhook functionality
+    print("\n🔗 Testing Resend Webhook Features")
+    print("-" * 30)
+    
+    if email_id_for_webhook_testing and test_lead_with_email:
+        lead_id = test_lead_with_email.get('id')
+        
+        # Test all webhook events in sequence
+        tester.test_webhook_resend_delivered(email_id_for_webhook_testing, lead_id)
+        tester.test_webhook_resend_opened(email_id_for_webhook_testing, lead_id)
+        tester.test_webhook_resend_clicked(email_id_for_webhook_testing, lead_id)
+        tester.test_webhook_resend_bounced(email_id_for_webhook_testing, lead_id)
+        
+        # Test tracking data after webhook events
+        tester.test_lead_tracking_data(lead_id)
+    else:
+        print("⚠️  No email ID available for webhook testing - testing with mock data")
+        
+        # Test webhook error handling even without real email
+        tester.test_webhook_unknown_email_id()
+        tester.test_webhook_no_email_id()
+    
+    # Always test webhook error handling
+    tester.test_webhook_unknown_email_id()
+    tester.test_webhook_no_email_id()
     
     # Print final results
     print("\n" + "=" * 50)
