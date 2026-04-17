@@ -1567,6 +1567,7 @@ async def get_stats():
     total_jobs = await db.scrape_jobs.count_documents({})
     total_leads = await db.leads.count_documents({})
     total_emails = await db.leads.count_documents({"email_status": "found"})
+    total_phones = await db.leads.count_documents({"phone": {"$nin": ["", None]}})
 
     pipeline = [{"$group": {"_id": None, "avg": {"$avg": "$lead_score"}}}]
     result = await db.leads.aggregate(pipeline).to_list(1)
@@ -1576,6 +1577,7 @@ async def get_stats():
         "total_jobs": total_jobs,
         "total_leads": total_leads,
         "total_emails": total_emails,
+        "total_phones": total_phones,
         "avg_lead_score": avg_score,
     }
 

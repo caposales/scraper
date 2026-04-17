@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
@@ -163,7 +163,7 @@ function EmailTracker({ tracking }) {
   );
 }
 
-export default function LeadTable({ leads, onStatusChange }) {
+export default function LeadTable({ leads, onStatusChange, highlightLeadId }) {
   const [sortField, setSortField] = useState("lead_score");
   const [sortDir, setSortDir] = useState("desc");
   const [expandedRow, setExpandedRow] = useState(null);
@@ -232,6 +232,8 @@ export default function LeadTable({ leads, onStatusChange }) {
     }
   };
 
+  const highlightRef = useRef(null);
+
   const toggleSort = (field) => {
     if (sortField === field) setSortDir(sortDir === "asc" ? "desc" : "asc");
     else { setSortField(field); setSortDir("desc"); }
@@ -281,6 +283,20 @@ export default function LeadTable({ leads, onStatusChange }) {
   const safePage = Math.min(page, totalPages);
   const paginated = sorted.slice((safePage - 1) * perPage, safePage * perPage);
   const startIdx = (safePage - 1) * perPage;
+
+  // Auto-scroll to highlighted lead
+  useEffect(() => {
+    if (highlightLeadId && sorted.length > 0) {
+      const idx = sorted.findIndex(l => l.id === highlightLeadId);
+      if (idx >= 0) {
+        const targetPage = Math.floor(idx / perPage) + 1;
+        if (targetPage !== page) setPage(targetPage);
+        setTimeout(() => {
+          highlightRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 300);
+      }
+    }
+  }, [highlightLeadId, sorted, perPage, page]);
 
   // Reset page when filters change
   const resetPage = () => setPage(1);
@@ -403,7 +419,16 @@ export default function LeadTable({ leads, onStatusChange }) {
 
               return (
                 <>
-                  <TableRow key={lead.id} data-testid={`lead-row-${globalIdx}`} className={`cursor-pointer ${isExpanded ? "bg-secondary" : ""}`} onClick={() => setExpandedRow(isExpanded ? null : lead.id)}>
+                  <TableRow
+                    key={lead.id}
+                    ref={lead.id === highlightLeadId ? highlightRef : null}
+                    data-testid={`lead-row-${globalIdx}`}
+                    className={`cursor-pointer transition-all duration-500 ${
+                      isExpanded ? "bg-secondary" :
+                      lead.id === highlightLeadId ? "bg-primary/10 ring-2 ring-primary/30 ring-inset" : ""
+                    }`}
+                    onClick={() => setExpandedRow(isExpanded ? null : lead.id)}
+                  >
                     <TableCell className="px-2 font-mono text-[11px] text-muted-foreground">{globalIdx + 1}</TableCell>
                     <TableCell className="font-medium text-sm max-w-[180px] truncate">
                       <div className="flex items-center gap-1.5">
@@ -528,7 +553,7 @@ export default function LeadTable({ leads, onStatusChange }) {
                                       <div className="text-[11px] text-muted-foreground italic">{opp.pitch_angle}</div>
                                       {opp.quotes?.length > 0 && (
                                         <div className="mt-1.5 space-y-1">
-                                          {opp.quotes.map((q, qi) => (
+                                          {[...new Set(opp.quotes)].map((q, qi) => (
                                             <div key={qi} className="flex items-start gap-1.5 text-[10px] text-muted-foreground bg-muted/50 p-1.5">
                                               <Quote size={10} className="shrink-0 mt-0.5 text-muted-foreground/50" />
                                               <span className="italic line-clamp-2">&quot;{q}&quot;</span>

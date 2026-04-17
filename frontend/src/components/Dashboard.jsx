@@ -19,7 +19,7 @@ import {
 import {
   Search, MapPin, Download, Mail, Trash2, Globe, Loader2, AlertCircle,
   Users, AtSign, Target, Menu, X, ChevronRight, MessageSquareWarning,
-  BarChart3, Plus, Clock, CalendarClock, Pause, Play,
+  BarChart3, Plus, Clock, CalendarClock, Pause, Play, Phone,
 } from "lucide-react";
 import LeadTable from "@/components/LeadTable";
 
@@ -48,6 +48,7 @@ export default function Dashboard() {
     total_jobs: 0,
     total_leads: 0,
     total_emails: 0,
+    total_phones: 0,
     avg_lead_score: 0,
   });
   const [isLoading, setIsLoading] = useState(false);
@@ -69,6 +70,7 @@ export default function Dashboard() {
   const [globalTotal, setGlobalTotal] = useState(0);
   const [globalPage, setGlobalPage] = useState(1);
   const [globalLoading, setGlobalLoading] = useState(false);
+  const [highlightLeadId, setHighlightLeadId] = useState(null);
 
   const fetchJobs = useCallback(async () => {
     try {
@@ -131,6 +133,14 @@ export default function Dashboard() {
       setGlobalTotal(res.data.total);
     } catch (e) { console.error(e); }
     setGlobalLoading(false);
+  };
+
+  const navigateToLead = (lead) => {
+    setGlobalView(null);
+    setSelectedJobId(lead.job_id);
+    setHighlightLeadId(lead.id);
+    // Clear highlight after 4 seconds
+    setTimeout(() => setHighlightLeadId(null), 4000);
   };
 
   // Poll selected job
@@ -642,7 +652,7 @@ export default function Dashboard() {
         {/* Main Content */}
         <main className="flex-1 flex flex-col overflow-hidden">
           {/* KPI Bar */}
-          <div className="border-b grid grid-cols-2 lg:grid-cols-4 divide-x">
+          <div className="border-b grid grid-cols-3 lg:grid-cols-5 divide-x">
             <KpiCard
               label="Total Leads"
               value={stats.total_leads}
@@ -656,6 +666,13 @@ export default function Dashboard() {
               icon={<AtSign size={16} />}
               testId="kpi-total-emails"
               onClick={() => openGlobalView("emails")}
+            />
+            <KpiCard
+              label="Phones Found"
+              value={stats.total_phones}
+              icon={<Phone size={16} />}
+              testId="kpi-total-phones"
+              onClick={() => openGlobalView("phones")}
             />
             <KpiCard
               label="Avg Score"
@@ -794,7 +811,7 @@ export default function Dashboard() {
                     ))}
                   </div>
                 ) : (
-                  <LeadTable leads={leads} onStatusChange={updateLeadStatus} />
+                  <LeadTable leads={leads} onStatusChange={updateLeadStatus} highlightLeadId={highlightLeadId} />
                 )}
               </div>
             </div>
@@ -849,7 +866,7 @@ export default function Dashboard() {
                       closed_lost: "text-red-700 bg-red-50",
                     }[lead.pipeline_status || "new"] || "text-muted-foreground bg-muted";
                     return (
-                      <tr key={lead.id} className="border-b hover:bg-secondary/30 transition-colors" data-testid={`global-lead-row-${idx}`}>
+                      <tr key={lead.id} className="border-b hover:bg-secondary/30 transition-colors cursor-pointer" data-testid={`global-lead-row-${idx}`} onClick={() => navigateToLead(lead)}>
                         <td className="py-2 pr-3 font-mono text-[11px] text-muted-foreground">
                           {(globalPage - 1) * 50 + idx + 1}
                         </td>
