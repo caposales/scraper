@@ -1580,6 +1580,44 @@ async def get_stats():
     }
 
 
+@api_router.get("/leads/all")
+async def get_all_leads(filter_type: str = "all", page: int = 1, per_page: int = 50):
+    """Get all leads across all jobs, optionally filtered. Returns source job info."""
+    query = {}
+    if filter_type == "emails":
+        query["email_status"] = "found"
+    elif filter_type == "phones":
+        query["phone"] = {"$ne": ""}
+
+    total = await db.leads.count_documents(query)
+    skip = (page - 1) * per_page
+
+    leads = await db.leads.find(query, {"_id": 0}).sort("lead_score", -1).skip(skip).limit(per_page).to_list(per_page)
+
+    # Enrich with job info (category, location, date)
+    job_ids = list(set(l.get("job_id", "") for l in leads))
+    jobs_map = {}
+    if job_ids:
+        jobs = await db.scrape_jobs.find({"id": {"$in": job_ids}}, {"_id": 0, "id": 1, "category": 1, "location": 1, "created_at": 1}).to_list(None)
+        jobs_map = {j["id"]: j for j in jobs}
+
+    for lead in leads:
+        job_info = jobs_map.get(lead.get("job_id", ""), {})
+        lead["source_job"] = {
+            "category": job_info.get("category", ""),
+            "location": job_info.get("location", ""),
+            "created_at": job_info.get("created_at", ""),
+        }
+
+    return {
+        "leads": leads,
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": max(1, -(-total // per_page)),
+    }
+
+
 # ========================================================
 # BATCH MULTI-LOCATION SCRAPING
 # ========================================================

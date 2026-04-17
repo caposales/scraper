@@ -63,6 +63,13 @@ export default function Dashboard() {
   const [batchMode, setBatchMode] = useState(false);
   const [locations, setLocations] = useState([""]);
 
+  // Global leads view (KPI click)
+  const [globalView, setGlobalView] = useState(null); // "all" | "emails" | "phones" | null
+  const [globalLeads, setGlobalLeads] = useState([]);
+  const [globalTotal, setGlobalTotal] = useState(0);
+  const [globalPage, setGlobalPage] = useState(1);
+  const [globalLoading, setGlobalLoading] = useState(false);
+
   const fetchJobs = useCallback(async () => {
     try {
       const res = await axios.get(`${API}/scrape/jobs`);
@@ -101,6 +108,29 @@ export default function Dashboard() {
       const res = await axios.get(`${API}/schedules`);
       setSchedules(res.data);
     } catch (e) { console.error(e); }
+  };
+
+  const openGlobalView = async (filterType) => {
+    setGlobalView(filterType);
+    setGlobalPage(1);
+    setGlobalLoading(true);
+    try {
+      const res = await axios.get(`${API}/leads/all?filter_type=${filterType}&page=1&per_page=50`);
+      setGlobalLeads(res.data.leads);
+      setGlobalTotal(res.data.total);
+    } catch (e) { console.error(e); }
+    setGlobalLoading(false);
+  };
+
+  const loadGlobalPage = async (pg) => {
+    setGlobalPage(pg);
+    setGlobalLoading(true);
+    try {
+      const res = await axios.get(`${API}/leads/all?filter_type=${globalView}&page=${pg}&per_page=50`);
+      setGlobalLeads(res.data.leads);
+      setGlobalTotal(res.data.total);
+    } catch (e) { console.error(e); }
+    setGlobalLoading(false);
   };
 
   // Poll selected job
@@ -618,12 +648,14 @@ export default function Dashboard() {
               value={stats.total_leads}
               icon={<Users size={16} />}
               testId="kpi-total-leads"
+              onClick={() => openGlobalView("all")}
             />
             <KpiCard
               label="Emails Found"
               value={stats.total_emails}
               icon={<AtSign size={16} />}
               testId="kpi-total-emails"
+              onClick={() => openGlobalView("emails")}
             />
             <KpiCard
               label="Avg Score"
@@ -770,6 +802,114 @@ export default function Dashboard() {
         </main>
       </div>
 
+      {/* Global Leads View Dialog */}
+      <Dialog open={!!globalView} onOpenChange={() => setGlobalView(null)}>
+        <DialogContent className="max-w-4xl max-h-[85vh] flex flex-col">
+          <DialogHeader>
+            <DialogTitle className="font-heading">
+              {globalView === "all" && "All Leads"}
+              {globalView === "emails" && "Leads with Emails"}
+              {globalView === "phones" && "Leads with Phone Numbers"}
+              <span className="text-muted-foreground font-body font-normal text-sm ml-2">
+                ({globalTotal} total)
+              </span>
+            </DialogTitle>
+            <DialogDescription>
+              Across all scrape jobs, sorted by lead score
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex-1 overflow-auto custom-scrollbar -mx-6 px-6">
+            {globalLoading ? (
+              <div className="space-y-2 py-4">
+                {[...Array(8)].map((_, i) => <Skeleton key={i} className="h-10 w-full" />)}
+              </div>
+            ) : (
+              <table className="w-full text-sm" data-testid="global-leads-table">
+                <thead className="sticky top-0 bg-background z-10">
+                  <tr className="border-b text-left">
+                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">#</th>
+                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">Name</th>
+                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">Phone</th>
+                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">Email</th>
+                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">Score</th>
+                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">Pipeline</th>
+                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">Source</th>
+                    <th className="py-2 text-xs font-medium text-muted-foreground">Scraped</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {globalLeads.map((lead, idx) => {
+                    const src = lead.source_job || {};
+                    const pipelineCls = {
+                      new: "text-muted-foreground bg-muted",
+                      contacted: "text-blue-700 bg-blue-50",
+                      interested: "text-amber-700 bg-amber-50",
+                      closed_won: "text-emerald-700 bg-emerald-50",
+                      closed_lost: "text-red-700 bg-red-50",
+                    }[lead.pipeline_status || "new"] || "text-muted-foreground bg-muted";
+                    return (
+                      <tr key={lead.id} className="border-b hover:bg-secondary/30 transition-colors" data-testid={`global-lead-row-${idx}`}>
+                        <td className="py-2 pr-3 font-mono text-[11px] text-muted-foreground">
+                          {(globalPage - 1) * 50 + idx + 1}
+                        </td>
+                        <td className="py-2 pr-3 font-medium max-w-[180px] truncate">
+                          {lead.name}
+                          {lead.is_duplicate && (
+                            <span className="text-[9px] font-mono ml-1 px-1 border border-purple-200 bg-purple-50 text-purple-700">DUP</span>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 font-mono text-xs">
+                          {lead.phone || <span className="text-muted-foreground/40">-</span>}
+                        </td>
+                        <td className="py-2 pr-3 text-xs max-w-[180px] truncate">
+                          {lead.email ? (
+                            <a href={`mailto:${lead.email}`} className="font-mono text-primary hover:underline">{lead.email}</a>
+                          ) : (
+                            <span className="text-muted-foreground/40">-</span>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3">
+                          <span className={`font-mono text-xs font-semibold px-1.5 py-0.5 border ${
+                            lead.lead_score >= 70 ? "text-emerald-700 bg-emerald-50 border-emerald-200" :
+                            lead.lead_score >= 40 ? "text-amber-700 bg-amber-50 border-amber-200" :
+                            "text-red-700 bg-red-50 border-red-200"
+                          }`}>{lead.lead_score}</span>
+                        </td>
+                        <td className="py-2 pr-3">
+                          <span className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 ${pipelineCls}`}>
+                            {(lead.pipeline_status || "new").replace("_", " ")}
+                          </span>
+                        </td>
+                        <td className="py-2 pr-3 text-[11px] text-muted-foreground max-w-[140px] truncate">
+                          {src.category && `${src.category} in ${src.location}`}
+                        </td>
+                        <td className="py-2 text-[11px] font-mono text-muted-foreground whitespace-nowrap">
+                          {src.created_at ? new Date(src.created_at).toLocaleDateString() : "-"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          {/* Pagination */}
+          {globalTotal > 50 && (
+            <div className="flex items-center justify-between pt-3 border-t">
+              <span className="text-[11px] text-muted-foreground font-mono">
+                {(globalPage - 1) * 50 + 1}-{Math.min(globalPage * 50, globalTotal)} of {globalTotal}
+              </span>
+              <div className="flex gap-1">
+                <Button variant="ghost" size="sm" className="h-7 text-xs" disabled={globalPage <= 1} onClick={() => loadGlobalPage(globalPage - 1)}>Prev</Button>
+                <Button variant="ghost" size="sm" className="h-7 text-xs" disabled={globalPage * 50 >= globalTotal} onClick={() => loadGlobalPage(globalPage + 1)}>Next</Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
       {/* Schedule Dialog */}
       <Dialog open={showScheduleDialog} onOpenChange={setShowScheduleDialog}>
         <DialogContent className="max-w-sm">
@@ -814,9 +954,13 @@ export default function Dashboard() {
   );
 }
 
-function KpiCard({ label, value, icon, testId, mono }) {
+function KpiCard({ label, value, icon, testId, mono, onClick }) {
   return (
-    <div className="px-4 py-3 flex items-center gap-3" data-testid={testId}>
+    <div
+      className={`px-4 py-3 flex items-center gap-3 ${onClick ? "cursor-pointer hover:bg-secondary/50 transition-colors" : ""}`}
+      data-testid={testId}
+      onClick={onClick}
+    >
       <div className="text-muted-foreground">{icon}</div>
       <div>
         <div
@@ -828,6 +972,7 @@ function KpiCard({ label, value, icon, testId, mono }) {
         </div>
         <div className="text-[11px] text-muted-foreground font-body mt-0.5">
           {label}
+          {onClick && <span className="text-primary ml-1">&rarr;</span>}
         </div>
       </div>
     </div>
