@@ -18,6 +18,7 @@ import io
 import csv
 import httpx
 import asyncio
+import json
 import resend
 from svix.webhooks import Webhook
 
@@ -557,64 +558,117 @@ async def extract_reviews_from_page(page):
 
 
 # --- Secondary Source Enrichment ---
+SKIP_DOMAINS = [
+    'google.com', 'google.', 'gstatic.com', 'googleapis.com',
+    'youtube.com', 'facebook.com', 'twitter.com', 'instagram.com',
+    'linkedin.com', 'yelp.com', 'angi.com', 'bbb.org', 'mapquest.com',
+    'yellowpages.com', 'whitepages.com', 'manta.com', 'thumbtack.com',
+    'homeadvisor.com', 'angieslist.com', 'nextdoor.com', 'tripadvisor.com',
+    'reddit.com', 'wikipedia.org', 'amazon.com', 'apple.com',
+]
+
+
 async def enrich_lead_from_google_search(page, name, location):
-    """Search Google for a business to find missing phone/website from Knowledge Panel, Yelp, etc."""
-    enriched = {"phone": "", "website": "", "rating": None, "review_count": None}
+    """Search Google for a business to find missing phone/website/email."""
+    enriched = {"phone": "", "website": "", "email": "", "rating": None, "review_count": None}
 
     try:
         query = f"{name} {location}"
         search_url = f"https://www.google.com/search?q={quote(query)}"
         await page.goto(search_url, wait_until='domcontentloaded')
-        await page.wait_for_timeout(2000)
+        await page.wait_for_timeout(2500)
 
-        enriched = await page.evaluate('''
-            () => {
-                const r = { phone: '', website: '', rating: null, review_count: null };
+        skip_str = json.dumps(SKIP_DOMAINS)
 
-                // Knowledge Panel phone
-                const allText = document.body.innerText;
-                const phoneMatch = allText.match(/\\(\\d{3}\\)\\s*\\d{3}[-.\\s]?\\d{4}/);
-                if (phoneMatch) r.phone = phoneMatch[0];
+        enriched = await page.evaluate(f'''
+            () => {{
+                const r = {{ phone: '', website: '', email: '', rating: null, review_count: null }};
+                const skipDomains = {skip_str};
+                const bodyText = document.body.innerText || '';
 
-                // Knowledge Panel website link
-                const links = document.querySelectorAll('a[href]');
-                for (const link of links) {
+                // === WEBSITE ===
+                // Strategy 1: Knowledge Panel "Website" button/link
+                const allLinks = document.querySelectorAll('a[href]');
+                for (const link of allLinks) {{
+                    const text = (link.textContent || '').toLowerCase().trim();
                     const href = link.href || '';
-                    const text = (link.textContent || '').toLowerCase();
-                    if ((text.includes('website') || text.includes('site')) && !href.includes('google.com') && !href.includes('yelp.com') && href.startsWith('http')) {
+                    if (text === 'website' && href.startsWith('http')) {{
                         r.website = href;
                         break;
-                    }
-                }
+                    }}
+                }}
 
-                // Try to get rating from Knowledge Panel
+                // Strategy 2: First organic search result URL (most reliable)
+                if (!r.website) {{
+                    // Google wraps organic results in <a> tags with data-ved attribute
+                    const organicLinks = document.querySelectorAll('#search a[href][data-ved], #rso a[href]');
+                    for (const link of organicLinks) {{
+                        const href = link.href || '';
+                        if (!href.startsWith('http')) continue;
+                        const dominated = skipDomains.some(d => href.includes(d));
+                        if (!dominated && !href.includes('/search?') && !href.includes('/maps/')) {{
+                            r.website = href;
+                            break;
+                        }}
+                    }}
+                }}
+
+                // Strategy 3: Any link in the page that looks like a business website
+                if (!r.website) {{
+                    for (const link of allLinks) {{
+                        const href = link.href || '';
+                        if (!href.startsWith('http')) continue;
+                        const dominated = skipDomains.some(d => href.includes(d));
+                        if (!dominated && !href.includes('google') && !href.includes('/search') && !href.includes('/maps/')) {{
+                            // Check if the link text or parent contains business-related content
+                            const parentText = (link.closest('div') || {{}}).textContent || '';
+                            if (parentText.length < 500) {{
+                                r.website = href;
+                                break;
+                            }}
+                        }}
+                    }}
+                }}
+
+                // === PHONE ===
+                // Check entire page text for phone patterns
+                const phonePatterns = [
+                    /\\(\\d{{3}}\\)\\s*\\d{{3}}[-.\\s]?\\d{{4}}/,
+                    /\\d{{3}}[-.\\s]\\d{{3}}[-.\\s]\\d{{4}}/,
+                ];
+                for (const pattern of phonePatterns) {{
+                    const m = bodyText.match(pattern);
+                    if (m) {{ r.phone = m[0]; break; }}
+                }}
+
+                // === EMAIL ===
+                const emailMatch = bodyText.match(/[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{{2,}}/);
+                if (emailMatch) {{
+                    const email = emailMatch[0].toLowerCase();
+                    const junk = ['example.com', 'google.com', 'sentry', 'wixpress', 'schema.org'];
+                    if (!junk.some(j => email.includes(j))) {{
+                        r.email = email;
+                    }}
+                }}
+
+                // === RATING ===
                 const ratingEls = document.querySelectorAll('[role="img"]');
-                for (const el of ratingEls) {
+                for (const el of ratingEls) {{
                     const label = el.getAttribute('aria-label') || '';
                     const m = label.match(/([\\.\\d]+).*(?:out of|star)/i);
-                    if (m) { r.rating = parseFloat(m[1]); break; }
-                }
+                    if (m) {{ r.rating = parseFloat(m[1]); break; }}
+                }}
 
-                // Try review count
+                // === REVIEW COUNT ===
                 const spans = document.querySelectorAll('span, a');
-                for (const span of spans) {
+                for (const span of spans) {{
                     const t = span.textContent || '';
                     const m = t.match(/([\\d,]+)\\s*(?:review|Google review)/i);
-                    if (m) { r.review_count = parseInt(m[1].replace(/,/g, '')); break; }
-                }
-
-                // Fallback: check Yelp/Angi links in results for phone
-                if (!r.phone) {
-                    const resultTexts = document.querySelectorAll('.VwiC3b, [data-sncf], [data-snf]');
-                    for (const el of resultTexts) {
-                        const t = el.textContent || '';
-                        const pm = t.match(/\\(\\d{3}\\)\\s*\\d{3}[-.\\s]?\\d{4}/);
-                        if (pm) { r.phone = pm[0]; break; }
-                    }
-                }
+                    if (m) {{ r.review_count = parseInt(m[1].replace(/,/g, '')); break; }}
+                }}
 
                 return r;
-            }
+            }}
         ''')
     except Exception as e:
         logger.warning(f"Enrichment search failed for {name}: {e}")
@@ -1092,6 +1146,91 @@ async def run_email_extraction(job_id: str):
 
 
 # ========================================================
+# DATA ENRICHMENT (Re-run on existing leads)
+# ========================================================
+
+async def run_data_enrichment(job_id: str):
+    """Re-enrich leads that are missing website/phone/email by searching Google."""
+    try:
+        await db.scrape_jobs.update_one(
+            {"id": job_id}, {"$set": {"status": "enriching", "progress": 0}}
+        )
+
+        job = await db.scrape_jobs.find_one({"id": job_id}, {"_id": 0, "location": 1})
+        location = job.get("location", "") if job else ""
+
+        leads = await db.leads.find(
+            {"job_id": job_id},
+            {"_id": 0, "id": 1, "name": 1, "phone": 1, "website": 1, "email": 1,
+             "rating": 1, "review_count": 1, "lead_score": 1, "score_reasons": 1}
+        ).to_list(None)
+
+        total = len(leads)
+        enriched_count = 0
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=BROWSER_ARGS)
+            context = await browser.new_context(user_agent=USER_AGENT, viewport={'width': 1920, 'height': 1080}, locale='en-US')
+            page = await context.new_page()
+            page.set_default_timeout(12000)
+
+            for idx, lead in enumerate(leads):
+                name = lead.get("name", "")
+                needs_website = not lead.get("website")
+                needs_phone = not lead.get("phone")
+                needs_email = not lead.get("email")
+
+                if not (needs_website or needs_phone or needs_email):
+                    # Lead already has all data
+                    progress = int(((idx + 1) / max(total, 1)) * 100)
+                    await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"progress": progress}})
+                    continue
+
+                try:
+                    enriched = await enrich_lead_from_google_search(page, name, location)
+                    updates = {}
+
+                    if needs_website and enriched.get("website"):
+                        updates["website"] = enriched["website"]
+                    if needs_phone and enriched.get("phone"):
+                        updates["phone"] = enriched["phone"]
+                    if needs_email and enriched.get("email"):
+                        updates["email"] = enriched["email"]
+                        updates["email_status"] = "found"
+                    if not lead.get("rating") and enriched.get("rating"):
+                        updates["rating"] = enriched["rating"]
+                    if not lead.get("review_count") and enriched.get("review_count"):
+                        updates["review_count"] = enriched["review_count"]
+
+                    if updates:
+                        # Recalculate lead score with new data
+                        merged = {**lead, **updates}
+                        new_score, new_reasons = calculate_lead_score(merged)
+                        updates["lead_score"] = new_score
+                        updates["score_reasons"] = new_reasons
+
+                        await db.leads.update_one({"id": lead["id"]}, {"$set": updates})
+                        enriched_count += 1
+                        logger.info(f"Enriched {name}: {list(updates.keys())}")
+
+                except Exception as e:
+                    logger.warning(f"Enrichment failed for {name}: {e}")
+
+                progress = int(((idx + 1) / max(total, 1)) * 100)
+                await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"progress": progress}})
+
+            await browser.close()
+
+        await db.scrape_jobs.update_one(
+            {"id": job_id}, {"$set": {"status": "completed", "progress": 100}}
+        )
+        logger.info(f"Enrichment {job_id} done: {enriched_count} leads updated")
+    except Exception as e:
+        logger.error(f"Enrichment {job_id} failed: {e}")
+        await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"status": "error", "error_message": str(e)}})
+
+
+# ========================================================
 # REVIEW ANALYSIS (Playwright-based)
 # ========================================================
 
@@ -1254,6 +1393,16 @@ async def start_review_analysis(job_id: str, background_tasks: BackgroundTasks):
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     background_tasks.add_task(run_review_analysis, job_id)
+    return {"status": "started"}
+
+
+@api_router.post("/scrape/jobs/{job_id}/enrich")
+async def start_enrichment(job_id: str, background_tasks: BackgroundTasks):
+    """Re-enrich leads missing website/phone/email by Googling each business."""
+    job = await db.scrape_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    background_tasks.add_task(run_data_enrichment, job_id)
     return {"status": "started"}
 
 

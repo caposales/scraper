@@ -19,7 +19,7 @@ import {
 import {
   Search, MapPin, Download, Mail, Trash2, Globe, Loader2, AlertCircle,
   Users, AtSign, Target, Menu, X, ChevronRight, MessageSquareWarning,
-  BarChart3, Plus, Clock, CalendarClock, Pause, Play, Phone,
+  BarChart3, Plus, Clock, CalendarClock, Pause, Play, Phone, Sparkles,
 } from "lucide-react";
 import LeadTable from "@/components/LeadTable";
 
@@ -255,6 +255,17 @@ export default function Dashboard() {
     }
   };
 
+  const startEnrichment = async () => {
+    try {
+      await axios.post(
+        `${API}/scrape/jobs/${selectedJobId}/enrich`
+      );
+      toast.success("Data enrichment started - Googling each lead for missing info");
+    } catch (e) {
+      toast.error("Failed to start enrichment");
+    }
+  };
+
   const downloadCSV = async () => {
     try {
       const response = await axios.get(
@@ -334,6 +345,7 @@ export default function Dashboard() {
     scraping: "text-primary",
     extracting_emails: "text-primary",
     analyzing_reviews: "text-primary",
+    enriching: "text-primary",
     completed: "text-emerald-700",
     error: "text-red-600",
   };
@@ -343,6 +355,7 @@ export default function Dashboard() {
     scraping: "Scraping...",
     extracting_emails: "Extracting Emails...",
     analyzing_reviews: "Analyzing Reviews...",
+    enriching: "Enriching Data...",
     completed: "Done",
     error: "Error",
   };
@@ -745,11 +758,30 @@ export default function Dashboard() {
                         className="h-7 text-xs font-body rounded-sm"
                       >
                         <MessageSquareWarning size={13} className="mr-1.5" />
-                        Analyze Reviews
+                        Reviews
                       </Button>
                     </TooltipTrigger>
                     <TooltipContent>
                       Scan reviews for pain points & sales opportunities
+                    </TooltipContent>
+                  </Tooltip>
+
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        data-testid="enrich-data-btn"
+                        variant="outline"
+                        size="sm"
+                        onClick={startEnrichment}
+                        disabled={isJobActive || leads.length === 0}
+                        className="h-7 text-xs font-body rounded-sm"
+                      >
+                        <Sparkles size={13} className="mr-1.5" />
+                        Enrich
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      Google each lead to find missing website, phone, email
                     </TooltipContent>
                   </Tooltip>
 
