@@ -92,6 +92,10 @@ class OutreachEmailRequest(BaseModel):
     body_html: str
 
 
+class InvestigateRequest(BaseModel):
+    lead_ids: list  # list of lead IDs to investigate
+
+
 # --- Pain Point Detection ---
 PAIN_POINT_CATEGORIES = {
     "unreachable": {
@@ -674,6 +678,412 @@ async def enrich_lead_from_google_search(page, name, location):
         logger.warning(f"Enrichment search failed for {name}: {e}")
 
     return enriched
+
+
+# ========================================================
+# OWNER INVESTIGATION / SKIP TRACING
+# ========================================================
+
+COMMON_EMAIL_PROVIDERS = ['gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'aol.com', 'icloud.com', 'me.com']
+
+
+def generate_email_patterns(first_name, last_name, domain):
+    """Generate likely email addresses from owner name + business domain."""
+    if not first_name or not domain:
+        return []
+    fn = first_name.lower().strip()
+    ln = (last_name or "").lower().strip()
+    patterns = [
+        f"{fn}@{domain}",
+        f"{fn[0]}{ln}@{domain}" if ln else None,
+        f"{fn}.{ln}@{domain}" if ln else None,
+        f"{fn}{ln}@{domain}" if ln else None,
+        f"{fn[0]}.{ln}@{domain}" if ln else None,
+        f"{fn}_{ln}@{domain}" if ln else None,
+    ]
+    return [p for p in patterns if p]
+
+
+async def lookup_wa_sos(business_name, page=None):
+    """Search Washington State Secretary of State for business owner/registered agent via Playwright."""
+    if not page:
+        return None
+    try:
+        clean_name = re.sub(r'[^\w\s]', '', business_name).strip()
+        await page.goto(f"https://ccfs.sos.wa.gov/#/", wait_until='domcontentloaded')
+        await page.wait_for_timeout(2000)
+
+        # Type in search box
+        search_input = page.locator('input[placeholder*="Search"], input[type="text"]').first
+        if await search_input.is_visible(timeout=5000):
+            await search_input.fill(clean_name)
+            await page.wait_for_timeout(500)
+            await page.keyboard.press('Enter')
+            await page.wait_for_timeout(3000)
+
+            # Click first result
+            first_link = page.locator('table a, .search-results a, a[href*="Detail"]').first
+            if await first_link.is_visible(timeout=5000):
+                await first_link.click()
+                await page.wait_for_timeout(2500)
+
+                # Extract info from detail page
+                info = await page.evaluate('''
+                    () => {
+                        const text = document.body.innerText || '';
+                        const r = { owner_name: '', owner_title: '', agent_name: '', business_name: '', status: '' };
+
+                        // Look for Governor/Member/Manager patterns
+                        const govMatch = text.match(/(?:Governor|Member|Manager|Organizer|President|CEO)[:\\s]+([A-Z][A-Za-z]+\\s[A-Z][A-Za-z]+)/);
+                        if (govMatch) { r.owner_name = govMatch[1]; r.owner_title = govMatch[0].split(':')[0].trim(); }
+
+                        // Registered Agent
+                        const agentMatch = text.match(/Registered Agent[:\\s]+([^\\n]+)/i);
+                        if (agentMatch) r.agent_name = agentMatch[1].trim();
+
+                        if (!r.owner_name) r.owner_name = r.agent_name;
+
+                        // Business name and status
+                        const h1 = document.querySelector('h1, h2, .entity-name');
+                        if (h1) r.business_name = h1.textContent.trim();
+
+                        const statusMatch = text.match(/(?:Status|State)[:\\s]+(Active|Inactive|Expired|Dissolved)/i);
+                        if (statusMatch) r.status = statusMatch[1];
+
+                        return r;
+                    }
+                ''')
+
+                if info.get('owner_name'):
+                    return {
+                        "owner_name": info["owner_name"],
+                        "owner_title": info.get("owner_title", "Registered Agent"),
+                        "agent_name": info.get("agent_name", ""),
+                        "business_legal_name": info.get("business_name", ""),
+                        "status": info.get("status", ""),
+                        "source": "WA Secretary of State",
+                    }
+    except Exception as e:
+        logger.warning(f"WA SOS lookup failed for {business_name}: {e}")
+    return None
+
+
+async def lookup_id_sos(page, business_name):
+    """Search Idaho Secretary of State for business owner via Playwright."""
+    try:
+        clean_name = re.sub(r'[^\w\s]', '', business_name).strip()
+        await page.goto("https://sosbiz.idaho.gov/search/business", wait_until='domcontentloaded')
+        await page.wait_for_timeout(2000)
+
+        # Type business name in search
+        search_input = page.locator('input[type="text"]').first
+        await search_input.fill(clean_name)
+        await page.wait_for_timeout(500)
+
+        # Click search
+        search_btn = page.locator('button[type="submit"], button:has-text("Search")').first
+        await search_btn.click()
+        await page.wait_for_timeout(3000)
+
+        # Click first result
+        first_result = page.locator('a:has-text("Form Info"), table a').first
+        if await first_result.is_visible(timeout=3000):
+            await first_result.click()
+            await page.wait_for_timeout(2000)
+
+            # Extract owner/agent info from the detail page
+            info = await page.evaluate('''
+                () => {
+                    const text = document.body.innerText || '';
+                    const result = { owner_name: '', agent_name: '', business_name: '' };
+
+                    // Look for registered agent
+                    const agentMatch = text.match(/Registered Agent[:\\s]+([^\\n]+)/i);
+                    if (agentMatch) result.agent_name = agentMatch[1].trim();
+
+                    // Look for member/manager/organizer
+                    const memberMatch = text.match(/(?:Member|Manager|Organizer|Principal)[:\\s]+([^\\n]+)/i);
+                    if (memberMatch) result.owner_name = memberMatch[1].trim();
+
+                    if (!result.owner_name) result.owner_name = result.agent_name;
+
+                    return result;
+                }
+            ''')
+            return {
+                "owner_name": info.get("owner_name", ""),
+                "owner_title": "Registered Agent",
+                "agent_name": info.get("agent_name", ""),
+                "source": "ID Secretary of State",
+            }
+    except Exception as e:
+        logger.warning(f"ID SOS lookup failed for {business_name}: {e}")
+    return None
+
+
+NOT_NAMES = {'the', 'this', 'our', 'and', 'for', 'with', 'from', 'that', 'have', 'been', 'were', 'will',
+              'about', 'started', 'founded', 'created', 'built', 'established', 'site', 'page', 'team',
+              'company', 'business', 'services', 'landscape', 'landscaping', 'dental', 'plumbing', 'hvac'}
+
+
+def looks_like_real_name(name_str):
+    """Validate that a string looks like a real person name."""
+    if not name_str or len(name_str) < 4:
+        return False
+    parts = name_str.split()
+    if len(parts) < 2 or len(parts) > 4:
+        return False
+    for part in parts:
+        if part.lower() in NOT_NAMES:
+            return False
+        if not part[0].isupper():
+            return False
+        if len(part) < 2:
+            return False
+    return True
+
+
+async def find_owner_from_google(page, business_name, location):
+    """Google search for the business owner's name."""
+    try:
+        queries = [
+            f'"{business_name}" {location} owner',
+            f'"{business_name}" {location} founded by',
+        ]
+        for query in queries:
+            await page.goto(f"https://www.google.com/search?q={quote(query)}", wait_until='domcontentloaded')
+            await page.wait_for_timeout(2000)
+
+            result = await page.evaluate('''
+                () => {
+                    const text = document.body.innerText || '';
+                    const patterns = [
+                        /(?:owned by|founded by|owner[:\\s]+|operated by|proprietor[:\\s]+)([A-Z][a-z]+ [A-Z][a-z]+(?:\\s[A-Z][a-z]+)?)/i,
+                        /([A-Z][a-z]+ [A-Z][a-z]+)(?:\\s*,\\s*(?:owner|founder|president|ceo|operator))/i,
+                    ];
+                    for (const p of patterns) {
+                        const m = text.match(p);
+                        if (m) return m[1].trim();
+                    }
+                    return '';
+                }
+            ''')
+            if result and looks_like_real_name(result):
+                return result
+    except Exception:
+        pass
+    return ""
+
+
+async def find_owner_from_website(page, website):
+    """Crawl the business website /about /team page for owner info."""
+    if not website:
+        return ""
+    base = website.rstrip('/')
+    paths = ['/about', '/about-us', '/our-team', '/team', '/our-story']
+
+    for path in paths:
+        try:
+            await page.goto(base + path, wait_until='domcontentloaded', timeout=8000)
+            await page.wait_for_timeout(1500)
+
+            result = await page.evaluate('''
+                () => {
+                    const text = document.body.innerText || '';
+                    const patterns = [
+                        /(?:owner|founder|president|ceo|principal)[,:\\s]+([A-Z][a-z]+ [A-Z][a-z]+)/i,
+                        /([A-Z][a-z]+ [A-Z][a-z]+)[,\\s]+(?:owner|founder|president|ceo|principal)/i,
+                    ];
+                    for (const p of patterns) {
+                        const m = text.match(p);
+                        if (m) return m[1].trim();
+                    }
+                    return '';
+                }
+            ''')
+            if result and looks_like_real_name(result):
+                return result
+        except Exception:
+            continue
+    return ""
+
+
+async def find_personal_email_from_google(page, owner_name, business_name, location):
+    """Search Google for the owner's personal email."""
+    try:
+        query = f'"{owner_name}" {business_name} {location} email'
+        await page.goto(f"https://www.google.com/search?q={quote(query)}", wait_until='domcontentloaded')
+        await page.wait_for_timeout(2000)
+
+        emails = await page.evaluate('''
+            () => {
+                const text = document.body.innerText || '';
+                const pattern = /[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}/g;
+                return text.match(pattern) || [];
+            }
+        ''')
+        valid = extract_emails_from_text(' '.join(emails))
+        return valid[0] if valid else ""
+    except Exception:
+        return ""
+
+
+async def find_linkedin_from_google(page, owner_name, business_name):
+    """Search Google for the owner's LinkedIn profile."""
+    try:
+        query = f'site:linkedin.com/in "{owner_name}" "{business_name}"'
+        await page.goto(f"https://www.google.com/search?q={quote(query)}", wait_until='domcontentloaded')
+        await page.wait_for_timeout(2000)
+
+        linkedin = await page.evaluate('''
+            () => {
+                const links = document.querySelectorAll('a[href*="linkedin.com/in/"]');
+                for (const l of links) {
+                    const href = l.href || '';
+                    if (href.includes('linkedin.com/in/')) return href;
+                }
+                return '';
+            }
+        ''')
+        return linkedin
+    except Exception:
+        return ""
+
+
+async def investigate_lead(lead, location, page):
+    """Full owner investigation for a single lead."""
+    name = lead.get("name", "")
+    website = lead.get("website", "")
+    address = lead.get("address", "")
+    lead_location = address or location
+
+    owner_info = {
+        "status": "completed",
+        "owner_name": "",
+        "owner_title": "",
+        "personal_email": "",
+        "personal_phone": "",
+        "linkedin_url": "",
+        "email_patterns": [],
+        "sos_data": None,
+        "source": "",
+        "discovered_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    # Step 1: Secretary of State lookup
+    is_wa = any(x in lead_location.lower() for x in ["wa", "washington", "spokane", "seattle", "tacoma"])
+    is_id = any(x in lead_location.lower() for x in ["id", "idaho", "boise", "coeur"])
+
+    if is_wa:
+        sos = await lookup_wa_sos(name, page)
+        if sos and sos.get("owner_name") and looks_like_real_name(sos["owner_name"]):
+            owner_info["owner_name"] = sos["owner_name"]
+            owner_info["owner_title"] = sos["owner_title"]
+            owner_info["sos_data"] = sos
+            owner_info["source"] = "WA Secretary of State"
+
+    if not owner_info["owner_name"] and is_id:
+        sos = await lookup_id_sos(page, name)
+        if sos and sos.get("owner_name") and looks_like_real_name(sos["owner_name"]):
+            owner_info["owner_name"] = sos["owner_name"]
+            owner_info["owner_title"] = sos["owner_title"]
+            owner_info["sos_data"] = sos
+            owner_info["source"] = "ID Secretary of State"
+
+    # Step 2: Google search for owner
+    if not owner_info["owner_name"]:
+        google_owner = await find_owner_from_google(page, name, lead_location)
+        if google_owner and looks_like_real_name(google_owner):
+            owner_info["owner_name"] = google_owner
+            owner_info["source"] = "Google Search"
+
+    # Step 3: Website /about /team page
+    if not owner_info["owner_name"] and website:
+        web_owner = await find_owner_from_website(page, website)
+        if web_owner and looks_like_real_name(web_owner):
+            owner_info["owner_name"] = web_owner
+            owner_info["source"] = "Business Website"
+
+    # If we found an owner name, find their personal details
+    if owner_info["owner_name"]:
+        name_parts = owner_info["owner_name"].split()
+        first = name_parts[0] if name_parts else ""
+        last = name_parts[-1] if len(name_parts) > 1 else ""
+
+        # Step 4: Generate email patterns
+        if website:
+            from urllib.parse import urlparse
+            try:
+                domain = urlparse(website).netloc.replace("www.", "")
+            except Exception:
+                domain = ""
+            if domain:
+                owner_info["email_patterns"] = generate_email_patterns(first, last, domain)
+
+        # Step 5: Search for personal email
+        personal_email = await find_personal_email_from_google(page, owner_info["owner_name"], name, lead_location)
+        if personal_email:
+            owner_info["personal_email"] = personal_email
+
+        # Step 6: Find LinkedIn
+        linkedin = await find_linkedin_from_google(page, owner_info["owner_name"], name)
+        if linkedin:
+            owner_info["linkedin_url"] = linkedin
+
+    return owner_info
+
+
+async def run_owner_investigation(job_id: str, lead_ids: list = None):
+    """Run owner investigation on leads in a job."""
+    try:
+        await db.scrape_jobs.update_one(
+            {"id": job_id}, {"$set": {"status": "investigating", "progress": 0}}
+        )
+
+        job = await db.scrape_jobs.find_one({"id": job_id}, {"_id": 0, "location": 1})
+        location = job.get("location", "") if job else ""
+
+        query = {"job_id": job_id}
+        if lead_ids:
+            query["id"] = {"$in": lead_ids}
+
+        leads = await db.leads.find(query, {"_id": 0}).to_list(None)
+        total = len(leads)
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=BROWSER_ARGS)
+            context = await browser.new_context(user_agent=USER_AGENT, viewport={'width': 1920, 'height': 1080}, locale='en-US')
+            page = await context.new_page()
+            page.set_default_timeout(12000)
+
+            for idx, lead in enumerate(leads):
+                try:
+                    result = await investigate_lead(lead, location, page)
+                    await db.leads.update_one(
+                        {"id": lead["id"]},
+                        {"$set": {"owner_info": result}}
+                    )
+                    if result.get("owner_name"):
+                        logger.info(f"Found owner for {lead['name']}: {result['owner_name']}")
+                except Exception as e:
+                    logger.warning(f"Investigation failed for {lead.get('name','')}: {e}")
+                    await db.leads.update_one(
+                        {"id": lead["id"]},
+                        {"$set": {"owner_info": {"status": "error", "owner_name": ""}}}
+                    )
+
+                progress = int(((idx + 1) / max(total, 1)) * 100)
+                await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"progress": progress}})
+
+            await browser.close()
+
+        await db.scrape_jobs.update_one(
+            {"id": job_id}, {"$set": {"status": "completed", "progress": 100}}
+        )
+        logger.info(f"Investigation {job_id} done for {total} leads")
+    except Exception as e:
+        logger.error(f"Investigation {job_id} failed: {e}")
+        await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"status": "error", "error_message": str(e)}})
 
 
 # --- Main Scrape Job ---
@@ -1404,6 +1814,29 @@ async def start_enrichment(job_id: str, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=404, detail="Job not found")
     background_tasks.add_task(run_data_enrichment, job_id)
     return {"status": "started"}
+
+
+@api_router.post("/scrape/jobs/{job_id}/investigate")
+async def start_investigation(job_id: str, background_tasks: BackgroundTasks):
+    """Run owner investigation on all leads in a job."""
+    job = await db.scrape_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    background_tasks.add_task(run_owner_investigation, job_id)
+    return {"status": "started"}
+
+
+@api_router.post("/leads/investigate-bulk")
+async def investigate_bulk(req: InvestigateRequest, background_tasks: BackgroundTasks):
+    """Investigate specific leads by ID."""
+    if not req.lead_ids:
+        raise HTTPException(status_code=400, detail="No lead IDs provided")
+    # Find the job_id from the first lead
+    lead = await db.leads.find_one({"id": req.lead_ids[0]}, {"_id": 0, "job_id": 1})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    background_tasks.add_task(run_owner_investigation, lead["job_id"], req.lead_ids)
+    return {"status": "started", "count": len(req.lead_ids)}
 
 
 @api_router.post("/scrape/batch")

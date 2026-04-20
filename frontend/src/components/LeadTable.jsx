@@ -19,7 +19,7 @@ import {
   ArrowUpDown, Star, ExternalLink, Phone, ChevronDown, ChevronRight,
   AlertTriangle, Lightbulb, Quote, Search, X, ChevronsLeft, ChevronsRight,
   ChevronLeft as PageLeft, ChevronRight as PageRight, Copy, Send, StickyNote, Loader2,
-  Eye, MousePointerClick, CheckCircle2, XCircle, MailCheck,
+  Eye, MousePointerClick, CheckCircle2, XCircle, MailCheck, UserSearch, Linkedin, Building2, FileText, AtSign,
 } from "lucide-react";
 import axios from "axios";
 import { toast } from "sonner";
@@ -531,6 +531,67 @@ export default function LeadTable({ leads, onStatusChange, highlightLeadId }) {
                                 <div className="mt-3">
                                   <h4 className="text-xs font-heading font-semibold uppercase tracking-wider text-muted-foreground mb-1.5 flex items-center gap-1"><MailCheck size={11} />Email Tracking</h4>
                                   <EmailTracker tracking={lead.email_tracking} />
+                                </div>
+                              )}
+
+                              {/* Owner Info Panel */}
+                              {lead.owner_info && lead.owner_info.status === "completed" && lead.owner_info.owner_name && (
+                                <div className="mt-3">
+                                  <h4 className="text-xs font-heading font-semibold uppercase tracking-wider text-muted-foreground mb-1.5 flex items-center gap-1">
+                                    <UserSearch size={11} />Owner / Decision Maker
+                                  </h4>
+                                  <div className="border bg-background p-3 space-y-2">
+                                    <div className="flex items-center justify-between">
+                                      <div>
+                                        <div className="text-sm font-medium">{lead.owner_info.owner_name}</div>
+                                        <div className="text-[10px] text-muted-foreground font-mono">{lead.owner_info.owner_title}</div>
+                                      </div>
+                                      <span className="text-[9px] font-mono text-muted-foreground px-1.5 py-0.5 border bg-muted">
+                                        via {lead.owner_info.source}
+                                      </span>
+                                    </div>
+
+                                    {lead.owner_info.personal_email && (
+                                      <div className="flex items-center gap-2 text-xs">
+                                        <AtSign size={11} className="text-muted-foreground" />
+                                        <a href={`mailto:${lead.owner_info.personal_email}`} className="font-mono text-primary hover:underline">{lead.owner_info.personal_email}</a>
+                                      </div>
+                                    )}
+
+                                    {lead.owner_info.linkedin_url && (
+                                      <div className="flex items-center gap-2 text-xs">
+                                        <Linkedin size={11} className="text-muted-foreground" />
+                                        <a href={lead.owner_info.linkedin_url} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline truncate max-w-[250px]" onClick={e => e.stopPropagation()}>
+                                          {lead.owner_info.linkedin_url.replace('https://www.linkedin.com/', '')}
+                                        </a>
+                                      </div>
+                                    )}
+
+                                    {lead.owner_info.email_patterns?.length > 0 && (
+                                      <div>
+                                        <div className="text-[10px] text-muted-foreground font-mono mb-1">Likely emails:</div>
+                                        <div className="flex flex-wrap gap-1">
+                                          {lead.owner_info.email_patterns.map((ep, i) => (
+                                            <span key={i} className="text-[10px] font-mono px-1.5 py-0.5 border bg-muted text-muted-foreground">{ep}</span>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    )}
+
+                                    {lead.owner_info.sos_data && (
+                                      <div className="text-[10px] text-muted-foreground flex items-center gap-1">
+                                        <Building2 size={10} />
+                                        {lead.owner_info.sos_data.business_legal_name || lead.name}
+                                        {lead.owner_info.sos_data.status && ` (${lead.owner_info.sos_data.status})`}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                              {lead.owner_info && lead.owner_info.status === "completed" && !lead.owner_info.owner_name && (
+                                <div className="mt-3 text-[11px] text-muted-foreground p-2 border border-dashed">
+                                  <UserSearch size={11} className="inline mr-1" />
+                                  No owner info found - try a manual search or different business name
                                 </div>
                               )}
                             </div>

@@ -19,7 +19,7 @@ import {
 import {
   Search, MapPin, Download, Mail, Trash2, Globe, Loader2, AlertCircle,
   Users, AtSign, Target, Menu, X, ChevronRight, MessageSquareWarning,
-  BarChart3, Plus, Clock, CalendarClock, Pause, Play, Phone, Sparkles,
+  BarChart3, Plus, Clock, CalendarClock, Pause, Play, Phone, Sparkles, UserSearch,
 } from "lucide-react";
 import LeadTable from "@/components/LeadTable";
 
@@ -266,6 +266,17 @@ export default function Dashboard() {
     }
   };
 
+  const startInvestigation = async () => {
+    try {
+      await axios.post(
+        `${API}/scrape/jobs/${selectedJobId}/investigate`
+      );
+      toast.success("Owner investigation started - checking SOS records, Google, LinkedIn");
+    } catch (e) {
+      toast.error("Failed to start investigation");
+    }
+  };
+
   const downloadCSV = async () => {
     try {
       const response = await axios.get(
@@ -346,6 +357,7 @@ export default function Dashboard() {
     extracting_emails: "text-primary",
     analyzing_reviews: "text-primary",
     enriching: "text-primary",
+    investigating: "text-primary",
     completed: "text-emerald-700",
     error: "text-red-600",
   };
@@ -356,6 +368,7 @@ export default function Dashboard() {
     extracting_emails: "Extracting Emails...",
     analyzing_reviews: "Analyzing Reviews...",
     enriching: "Enriching Data...",
+    investigating: "Finding Owners...",
     completed: "Done",
     error: "Error",
   };
@@ -782,6 +795,25 @@ export default function Dashboard() {
                     </TooltipTrigger>
                     <TooltipContent>
                       Google each lead to find missing website, phone, email
+                    </TooltipContent>
+                  </Tooltip>
+
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        data-testid="find-owners-btn"
+                        variant="outline"
+                        size="sm"
+                        onClick={startInvestigation}
+                        disabled={isJobActive || leads.length === 0}
+                        className="h-7 text-xs font-body rounded-sm"
+                      >
+                        <UserSearch size={13} className="mr-1.5" />
+                        Find Owners
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      Find business owners via SOS records, Google, LinkedIn
                     </TooltipContent>
                   </Tooltip>
 
