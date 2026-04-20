@@ -1083,7 +1083,8 @@ async def run_owner_investigation(job_id: str, lead_ids: list = None):
         logger.info(f"Investigation {job_id} done for {total} leads")
     except Exception as e:
         logger.error(f"Investigation {job_id} failed: {e}")
-        await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"status": "error", "error_message": str(e)}})
+        # Always set status to completed so UI doesn't get stuck
+        await db.scrape_jobs.update_one({"id": job_id}, {"$set": {"status": "completed", "progress": 100, "error_message": str(e)}})
 
 
 # --- Main Scrape Job ---

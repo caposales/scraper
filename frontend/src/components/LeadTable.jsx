@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import React, { useState, useMemo, useEffect, useRef } from "react";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
@@ -418,9 +418,8 @@ export default function LeadTable({ leads, onStatusChange, highlightLeadId }) {
               const globalIdx = startIdx + idx;
 
               return (
-                <>
+                <React.Fragment key={lead.id}>
                   <TableRow
-                    key={lead.id}
                     ref={lead.id === highlightLeadId ? highlightRef : null}
                     data-testid={`lead-row-${globalIdx}`}
                     className={`cursor-pointer transition-all duration-500 ${
@@ -632,7 +631,7 @@ export default function LeadTable({ leads, onStatusChange, highlightLeadId }) {
                       </TableCell>
                     </TableRow>
                   )}
-                </>
+                </React.Fragment>
               );
             })}
           </TableBody>
