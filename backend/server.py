@@ -16,6 +16,7 @@ import logging
 import re
 import io
 import csv
+import calendar
 import httpx
 import asyncio
 import json
@@ -950,6 +951,47 @@ async def find_linkedin_from_google(page, owner_name, business_name):
         return ""
 
 
+US_STATE_ALIASES = {
+    "wa": "WA",
+    "washington": "WA",
+    "id": "ID",
+    "idaho": "ID",
+}
+WA_CITY_HINTS = {"spokane", "seattle", "tacoma"}
+ID_CITY_HINTS = {"boise", "coeur"}
+
+
+def detect_investigation_state(location):
+    """Return WA or ID only when the location actually refers to that state."""
+    text = re.sub(r"[.'’]", "", (location or "").lower())
+    text = re.sub(r"\b\d{5}(?:-\d{4})?\b", " ", text)
+    parts = [part.strip() for part in text.split(",") if part.strip()]
+    while parts and parts[-1] in ("usa", "us", "united states", "united states of america"):
+        parts.pop()
+
+    if parts:
+        match = re.match(r"^(wa|washington|id|idaho)\b", parts[-1])
+        if match:
+            return US_STATE_ALIASES[match.group(1)]
+        tokens = set(re.findall(r"[a-z]+", parts[-1]))
+        if tokens & WA_CITY_HINTS:
+            return "WA"
+        if tokens & ID_CITY_HINTS:
+            return "ID"
+
+    # Locations without commas, such as "Spokane WA" or "Boise ID".
+    match = re.search(r"\b(wa|washington|id|idaho)\s*$", text)
+    if match:
+        return US_STATE_ALIASES[match.group(1)]
+
+    tokens = set(re.findall(r"[a-z]+", text))
+    if tokens & WA_CITY_HINTS:
+        return "WA"
+    if tokens & ID_CITY_HINTS:
+        return "ID"
+    return ""
+
+
 async def investigate_lead(lead, location, page):
     """Full owner investigation for a single lead."""
     name = lead.get("name", "")
@@ -971,8 +1013,9 @@ async def investigate_lead(lead, location, page):
     }
 
     # Step 1: Secretary of State lookup
-    is_wa = any(x in lead_location.lower() for x in ["wa", "washington", "spokane", "seattle", "tacoma"])
-    is_id = any(x in lead_location.lower() for x in ["id", "idaho", "boise", "coeur"])
+    state = detect_investigation_state(lead_location)
+    is_wa = state == "WA"
+    is_id = state == "ID"
 
     if is_wa:
         sos = await lookup_wa_sos(name, page)
@@ -2361,7 +2404,10 @@ def calculate_next_run(frequency: str, from_time=None):
     if frequency == "weekly":
         return (base + timedelta(weeks=1)).isoformat()
     elif frequency == "monthly":
-        return (base + timedelta(days=30)).isoformat()
+        year = base.year + (1 if base.month == 12 else 0)
+        month = 1 if base.month == 12 else base.month + 1
+        day = min(base.day, calendar.monthrange(year, month)[1])
+        return base.replace(year=year, month=month, day=day).isoformat()
     return (base + timedelta(days=1)).isoformat()
 
 
