@@ -301,11 +301,16 @@ def analyze_review_text(reviews_list):
 
 
 # --- Duplicate Detection ---
+def _normalize_duplicate_text(value):
+    """Normalize case and whitespace for duplicate comparisons."""
+    return " ".join((value or "").split()).lower()
+
+
 async def find_duplicate(lead_data, current_job_id):
     """Check if a lead already exists in another job. Match by phone or name+address."""
-    name = (lead_data.get("name") or "").strip().lower()
+    name = _normalize_duplicate_text(lead_data.get("name"))
     phone = (lead_data.get("phone") or "").strip()
-    address = (lead_data.get("address") or "").strip().lower()
+    address = _normalize_duplicate_text(lead_data.get("address"))
 
     if phone and len(phone) > 5:
         existing = await db.leads.find_one(
@@ -316,14 +321,21 @@ async def find_duplicate(lead_data, current_job_id):
             return existing
 
     if name and address and len(address) > 10:
-        existing = await db.leads.find_one(
-            {"job_id": {"$ne": current_job_id}},
+        # Query all leads with the same normalized name, then check the
+        # address prefix. Looking up only one arbitrary lead from another job
+        # causes real duplicates to be missed whenever an unrelated lead is
+        # returned first.
+        name_pattern = r"^\s*" + r"\s+".join(re.escape(part) for part in name.split()) + r"\s*$"
+        candidates = db.leads.find(
+            {
+                "job_id": {"$ne": current_job_id},
+                "name": {"$regex": name_pattern, "$options": "i"},
+            },
             {"_id": 0, "id": 1, "job_id": 1, "name": 1, "address": 1}
         )
-        # Fuzzy match: check if name starts the same way
-        if existing:
-            existing_name = (existing.get("name") or "").strip().lower()
-            existing_addr = (existing.get("address") or "").strip().lower()
+        async for existing in candidates:
+            existing_name = _normalize_duplicate_text(existing.get("name"))
+            existing_addr = _normalize_duplicate_text(existing.get("address"))
             if existing_name == name and address[:20] == existing_addr[:20]:
                 return existing
 
