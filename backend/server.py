@@ -19,6 +19,7 @@ import csv
 import httpx
 import asyncio
 import json
+import hashlib
 import resend
 from svix.webhooks import Webhook
 
@@ -384,6 +385,14 @@ def generate_outreach_email(lead):
 
     body = opening + findings + closing
     return subject, body
+
+
+def _append_pipeline_note(existing_notes, note):
+    """Append an automated activity note without discarding manual notes."""
+    existing = (existing_notes or "").strip()
+    if not existing:
+        return note
+    return f"{existing}\n{note}"
 
 
 # ========================================================
@@ -1935,18 +1944,25 @@ async def send_outreach_email(lead_id: str, req: OutreachEmailRequest):
         email_result = await asyncio.to_thread(resend.Emails.send, params)
 
         email_id = email_result.get("id", "")
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        current_status = lead.get("pipeline_status") or "new"
+        # Sending outreach advances a new lead to contacted, but must not
+        # regress leads that are already further along in the pipeline.
+        next_status = "contacted" if current_status == "new" else current_status
+        sent_note = f"Email sent to {req.recipient_email} on {now_dt.strftime('%Y-%m-%d %H:%M')}"
 
         # Auto-mark as contacted + store tracking info
         await db.leads.update_one(
             {"id": lead_id},
             {"$set": {
-                "pipeline_status": "contacted",
-                "pipeline_updated_at": datetime.now(timezone.utc).isoformat(),
-                "pipeline_notes": f"Email sent to {req.recipient_email} on {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}",
+                "pipeline_status": next_status,
+                "pipeline_updated_at": now,
+                "pipeline_notes": _append_pipeline_note(lead.get("pipeline_notes"), sent_note),
                 "outreach_email_id": email_id,
                 "email_tracking": {
                     "status": "sent",
-                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                    "sent_at": now,
                     "delivered_at": None,
                     "opened_at": None,
                     "clicked_at": None,
@@ -1980,6 +1996,16 @@ async def send_outreach_email(lead_id: str, req: OutreachEmailRequest):
 # RESEND WEBHOOK - Email Open/Click/Bounce Tracking
 # ========================================================
 
+TRACKING_STATUS_RANK = {
+    "sent": 0,
+    "delivered": 1,
+    "opened": 2,
+    "clicked": 3,
+    "bounced": 4,
+    "complained": 4,
+}
+
+
 @api_router.post("/webhooks/resend")
 async def resend_webhook(request: Request):
     """
@@ -2002,7 +2028,10 @@ async def resend_webhook(request: Request):
             raise HTTPException(status_code=401, detail="Invalid webhook signature")
     else:
         import json as _json
-        request_data = _json.loads(raw_body)
+        try:
+            request_data = _json.loads(raw_body)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
     event_type = request_data.get("type", "")
     data = request_data.get("data", {})
@@ -2021,61 +2050,87 @@ async def resend_webhook(request: Request):
     lead_id = tracking["lead_id"]
     now = datetime.now(timezone.utc).isoformat()
 
-    # Store the raw event
-    await db.email_events.insert_one({
-        "id": str(uuid.uuid4()),
-        "email_id": email_id,
-        "lead_id": lead_id,
-        "event_type": event_type,
-        "data": data,
-        "received_at": now,
-    })
+    # Svix retries reuse the same message ID. Fall back to hashing the raw body
+    # so identical retries are still deduplicated when the header is absent.
+    provider_event_id = request.headers.get("svix-id") or hashlib.sha256(raw_body).hexdigest()
+    event_insert = await db.email_events.update_one(
+        {"provider_event_id": provider_event_id},
+        {"$setOnInsert": {
+            "id": str(uuid.uuid4()),
+            "provider_event_id": provider_event_id,
+            "email_id": email_id,
+            "lead_id": lead_id,
+            "event_type": event_type,
+            "data": data,
+            "received_at": now,
+        }},
+        upsert=True,
+    )
+    if event_insert.upserted_id is None:
+        logger.info(f"Duplicate Resend webhook ignored: {event_type} for {email_id}")
+        return {"status": "ignored", "reason": "duplicate event"}
 
-    # Update lead tracking based on event type
+    lead = await db.leads.find_one(
+        {"id": lead_id},
+        {"_id": 0, "email_tracking": 1, "pipeline_status": 1, "pipeline_notes": 1},
+    )
+    if not lead:
+        return {"status": "ignored", "reason": "lead not found"}
+
+    tracking_state = lead.get("email_tracking") or {}
+    current_status = tracking_state.get("status") or "sent"
+    updates = {}
+
+    def advance_status(new_status):
+        """Only move tracking forward; out-of-order events must not regress it."""
+        current_rank = TRACKING_STATUS_RANK.get(current_status, 0)
+        new_rank = TRACKING_STATUS_RANK.get(new_status, 0)
+        if new_rank >= current_rank:
+            updates["email_tracking.status"] = new_status
+
     if event_type == "email.delivered":
-        await db.leads.update_one(
-            {"id": lead_id},
-            {"$set": {"email_tracking.status": "delivered", "email_tracking.delivered_at": now}}
-        )
-
+        advance_status("delivered")
+        if not tracking_state.get("delivered_at"):
+            updates["email_tracking.delivered_at"] = now
     elif event_type == "email.opened":
-        await db.leads.update_one(
-            {"id": lead_id},
-            {"$set": {"email_tracking.status": "opened", "email_tracking.opened_at": now},
-             "$inc": {"email_tracking.open_count": 1}}
-        )
+        advance_status("opened")
+        if not tracking_state.get("opened_at"):
+            updates["email_tracking.opened_at"] = now
+    elif event_type == "email.clicked":
+        advance_status("clicked")
+        if not tracking_state.get("clicked_at"):
+            updates["email_tracking.clicked_at"] = now
+    elif event_type == "email.bounced":
+        advance_status("bounced")
+        updates["email_tracking.bounced"] = True
+    elif event_type == "email.complained":
+        advance_status("complained")
 
+    if updates:
+        await db.leads.update_one({"id": lead_id}, {"$set": updates})
+
+    if event_type == "email.opened":
+        await db.leads.update_one(
+            {"id": lead_id}, {"$inc": {"email_tracking.open_count": 1}}
+        )
     elif event_type == "email.clicked":
         await db.leads.update_one(
-            {"id": lead_id},
-            {"$set": {
-                "email_tracking.status": "clicked",
-                "email_tracking.clicked_at": now,
-            },
-             "$inc": {"email_tracking.click_count": 1}}
+            {"id": lead_id}, {"$inc": {"email_tracking.click_count": 1}}
         )
-        # Auto-mark as interested when they click a link
-        await db.leads.update_one(
-            {"id": lead_id, "pipeline_status": {"$in": ["new", "contacted"]}},
-            {"$set": {
-                "pipeline_status": "interested",
-                "pipeline_updated_at": now,
-                "pipeline_notes": f"Auto-marked interested: clicked email link on {now[:10]}",
-            }}
-        )
-        logger.info(f"Lead {lead_id} auto-marked as interested (email click)")
-
-    elif event_type == "email.bounced":
-        await db.leads.update_one(
-            {"id": lead_id},
-            {"$set": {"email_tracking.status": "bounced", "email_tracking.bounced": True}}
-        )
-
-    elif event_type == "email.complained":
-        await db.leads.update_one(
-            {"id": lead_id},
-            {"$set": {"email_tracking.status": "complained"}}
-        )
+        # Auto-mark as interested when they click a link. Keep earlier manual
+        # pipeline notes instead of replacing them with the automated note.
+        existing_status = lead.get("pipeline_status") or "new"
+        if existing_status in ("new", "contacted"):
+            note = f"Auto-marked interested: clicked email link on {now[:10]}"
+            await db.leads.update_one(
+                {"id": lead_id, "pipeline_status": {"$in": ["new", "contacted"]}},
+                {"$set": {
+                    "pipeline_status": "interested",
+                    "pipeline_updated_at": now,
+                    "pipeline_notes": _append_pipeline_note(lead.get("pipeline_notes"), note),
+                }}
+            )
+            logger.info(f"Lead {lead_id} auto-marked as interested (email click)")
 
     return {"status": "processed", "event": event_type, "lead_id": lead_id}
 
