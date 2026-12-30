@@ -8,7 +8,7 @@ from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from pathlib import Path
 from bs4 import BeautifulSoup
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from playwright.async_api import async_playwright
 import os
 import uuid
@@ -16,6 +16,8 @@ import logging
 import re
 import io
 import csv
+import tempfile
+import time
 import httpx
 import asyncio
 import json
@@ -44,6 +46,24 @@ api_router = APIRouter(prefix="/api")
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+
+def configure_playwright_temp_dir(temp_root=None):
+    """Point Playwright's Node driver at a temp directory Python knows is writable.
+
+    Playwright creates its artifacts via Node's os.tmpdir(), which reads
+    TEMP/TMP/TMPDIR directly. Python's tempfile module can settle on a different
+    directory when the default temp folder is unusable (for example, its ACLs
+    reject file creation under Windows sandboxing). Without this, Python starts
+    fine but every browser launch fails with EPERM while creating
+    `playwright-artifacts-*`.
+    """
+    root = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
+    browser_temp = root / 'leadhunter-browser-temp'
+    browser_temp.mkdir(parents=True, exist_ok=True)
+    for name in ('TEMP', 'TMP', 'TMPDIR'):
+        os.environ[name] = str(browser_temp)
+    return browser_temp
+
 BROWSER_ARGS = [
     '--no-sandbox',
     '--disable-setuid-sandbox',
@@ -54,6 +74,81 @@ BROWSER_ARGS = [
 ]
 
 USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+
+# Google Maps can return the same place twice in one feed with a different
+# coordinate precision and different tracking query parameters. The feature ID
+# embedded in the URL path is stable for a place, so use it instead of the full
+# href when deduplicating.
+_MAPS_FEATURE_ID_RE = re.compile(r'!1s(0x[0-9a-fA-F]+:0x[0-9a-fA-F]+)')
+_MAPS_CID_RE = re.compile(r'!19s([A-Za-z0-9_-]+)')
+
+
+def canonical_place_key(place_url):
+    """Return a stable identity for a Google Maps place URL, or '' if unavailable."""
+    if not place_url:
+        return ''
+    for pattern in (_MAPS_FEATURE_ID_RE, _MAPS_CID_RE):
+        match = pattern.search(place_url)
+        if match:
+            return 'google:' + match.group(1).lower()
+
+    parsed = urlparse(place_url)
+    path = f'{parsed.netloc}{parsed.path}'.strip().lower().rstrip('/')
+    return f'url:{path}' if path else ''
+
+
+def _normalize_identity_text(value):
+    return re.sub(r'\s+', ' ', (value or '').strip()).casefold()
+
+
+def scrape_result_identity(result):
+    """Identity used to deduplicate results within a single scrape job.
+
+    Prefer the stable Google place ID. When a listing has no place_url, fall
+    back to name + address. Phone and address are intentionally not used on
+    their own: separate practices can share a phone or a building.
+    """
+    place_key = canonical_place_key(result.get('place_url', ''))
+    if place_key:
+        return place_key
+    name = _normalize_identity_text(result.get('name'))
+    address = _normalize_identity_text(result.get('address'))
+    if name:
+        return f'name-address:{name}|{address}'
+    return ''
+
+
+def dedupe_feed_listings(listings):
+    """Drop repeated cards for the same Google place before visiting them."""
+    unique = []
+    seen = set()
+    for listing in listings:
+        key = canonical_place_key(listing.get('href', ''))
+        if not key:
+            key = (
+                f"name:{_normalize_identity_text(listing.get('name'))}"
+                f"|url:{listing.get('href', '')}"
+            )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(listing)
+    return unique
+
+
+def dedupe_scrape_results(results):
+    """Drop repeated results for the same place from one scrape job."""
+    unique = []
+    seen = set()
+    for result in results:
+        key = scrape_result_identity(result)
+        if key and key in seen:
+            logger.info(f"Skipping duplicate scrape result: {result.get('name', '')}")
+            continue
+        if key:
+            seen.add(key)
+        unique.append(result)
+    return unique
 
 
 # --- Models ---
@@ -409,9 +504,16 @@ async def dismiss_consent(page):
             continue
 
 
-async def scroll_feed(page, max_scrolls=8):
-    """Scroll the results feed to load more listings."""
-    for i in range(max_scrolls):
+async def scroll_feed(page, max_scrolls=12):
+    """Scroll the results feed through the full budget.
+
+    Google Maps often pauses loading for one or more scrolls and then resumes
+    later, so an early stop based on "no new cards this scroll" can leave the
+    result set truncated. Keep scrolling until the budget is spent or the feed
+    itself disappears.
+    """
+    scrolls_done = 0
+    for _ in range(max_scrolls):
         try:
             scrolled = await page.evaluate('''
                 () => {
@@ -423,9 +525,11 @@ async def scroll_feed(page, max_scrolls=8):
             ''')
             if not scrolled:
                 break
-            await page.wait_for_timeout(1500)
+            scrolls_done += 1
+            await page.wait_for_timeout(2000)
         except Exception:
             break
+    return scrolls_done
 
 
 async def extract_feed_listings(page):
@@ -498,6 +602,52 @@ async def extract_place_details(page):
             return r;
         }
     ''')
+
+
+async def wait_for_place_details(page, timeout_ms=10000):
+    """Poll a Google Maps place page until its core details have hydrated."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    details = await extract_place_details(page)
+    while time.monotonic() < deadline:
+        has_core = details.get('name') and (
+            details.get('address') or details.get('phone') or details.get('website')
+        )
+        if has_core:
+            return details
+        await page.wait_for_timeout(500)
+        details = await extract_place_details(page)
+    return details
+
+
+async def load_place_details(page, listing, max_attempts=3):
+    """Visit one listing and extract its details, retrying transient failures."""
+    href = listing.get('href', '')
+    if not href:
+        raise ValueError("Listing has no place URL")
+
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = await page.goto(href, wait_until='domcontentloaded', timeout=25000)
+            if response and response.status >= 400:
+                raise RuntimeError(f"Google Maps returned HTTP {response.status}")
+            details = await wait_for_place_details(page)
+            if details.get('name'):
+                return details
+            last_error = "place details did not render"
+        except Exception as e:
+            last_error = e
+
+        logger.warning(
+            f"Attempt {attempt}/{max_attempts} failed for listing "
+            f"'{listing.get('name', '')}': {last_error}"
+        )
+        if attempt < max_attempts:
+            await page.wait_for_timeout(2000 * attempt)
+
+    raise RuntimeError(
+        f"Failed to load place details after {max_attempts} attempts: {last_error}"
+    )
 
 
 async def extract_reviews_from_page(page):
@@ -1136,7 +1286,8 @@ async def run_scrape_job(job_id: str, category: str, location: str):
 
             if not results:
                 # Scroll to load more results
-                await scroll_feed(page, max_scrolls=8)
+                scrolls_done = await scroll_feed(page, max_scrolls=12)
+                logger.info(f"Completed {scrolls_done} feed scroll passes")
 
                 await db.scrape_jobs.update_one(
                     {"id": job_id}, {"$set": {"progress": 25}}
@@ -1144,16 +1295,19 @@ async def run_scrape_job(job_id: str, category: str, location: str):
 
                 # Extract feed listings
                 listings = await extract_feed_listings(page)
-                logger.info(f"Found {len(listings)} listings in feed")
+                raw_listing_count = len(listings)
+                listings = dedupe_feed_listings(listings)
+                logger.info(
+                    f"Found {len(listings)} unique listings in feed "
+                    f"({raw_listing_count - len(listings)} duplicates skipped)"
+                )
 
                 total = len(listings)
 
                 # Visit each listing for full details
                 for idx, listing in enumerate(listings):
                     try:
-                        await page.goto(listing['href'], wait_until='domcontentloaded')
-                        await page.wait_for_timeout(2000)
-                        details = await extract_place_details(page)
+                        details = await load_place_details(page, listing)
 
                         result = {
                             'name': details.get('name') or listing.get('name', 'Unknown'),
@@ -1195,6 +1349,8 @@ async def run_scrape_job(job_id: str, category: str, location: str):
                     )
 
             await browser.close()
+
+        results = dedupe_scrape_results(results)
 
         # Save leads to DB with duplicate detection
         leads = []
@@ -2212,6 +2368,7 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
     try:
         total_locations = len(locations)
         all_leads = []
+        seen_batch_identities = set()
 
         for loc_idx, location in enumerate(locations):
             loc_label = f"[{loc_idx + 1}/{total_locations}] {location}"
@@ -2251,14 +2408,13 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
                                 results.append(details)
 
                     if not results:
-                        await scroll_feed(page, max_scrolls=6)
-                        listings = await extract_feed_listings(page)
+                        scrolls_done = await scroll_feed(page, max_scrolls=12)
+                        logger.info(f"Completed {scrolls_done} feed scroll passes for {location}")
+                        listings = dedupe_feed_listings(await extract_feed_listings(page))
 
                         for idx, listing in enumerate(listings):
                             try:
-                                await page.goto(listing['href'], wait_until='domcontentloaded')
-                                await page.wait_for_timeout(2000)
-                                details = await extract_place_details(page)
+                                details = await load_place_details(page, listing)
 
                                 result = {
                                     'name': details.get('name') or listing.get('name', 'Unknown'),
@@ -2302,8 +2458,15 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
             except Exception as e:
                 logger.warning(f"Batch scrape {job_id} location '{location}' failed: {e}")
 
+            results = dedupe_scrape_results(results)
+
             # Save leads for this location
             for result in results:
+                identity = scrape_result_identity(result)
+                if identity and identity in seen_batch_identities:
+                    continue
+                if identity:
+                    seen_batch_identities.add(identity)
                 score, reasons = calculate_lead_score(result)
                 lead = {
                     "id": str(uuid.uuid4()),
@@ -2461,6 +2624,8 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def start_scheduler():
+    browser_temp = configure_playwright_temp_dir()
+    logger.info(f"Playwright temp directory: {browser_temp}")
     asyncio.create_task(scheduler_loop())
     logger.info("Scheduler started")
 
