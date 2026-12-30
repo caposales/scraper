@@ -1775,7 +1775,7 @@ async def get_job(job_id: str):
     job = await db.scrape_jobs.find_one({"id": job_id}, {"_id": 0})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    leads = await db.leads.find({"job_id": job_id}, {"_id": 0}).to_list(500)
+    leads = await db.leads.find({"job_id": job_id}, {"_id": 0}).to_list(None)
     job["leads"] = leads
     return job
 
@@ -2097,17 +2097,36 @@ async def get_lead_tracking(lead_id: str):
     }
 
 
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
+def _csv_safe_cell(value):
+    """Neutralize spreadsheet formula injection while preserving the raw value."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in CSV_FORMULA_PREFIXES or value.lstrip()[:1] in ("=", "+", "-", "@"):
+        return "'" + value
+    return value
+
+
+def _safe_export_filename(category, location):
+    """Build an ASCII-safe attachment filename from user-provided job fields."""
+    base = f"{category or 'leads'}_{location or 'export'}"
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-")
+    return f"{base or 'leads'}.csv"
+
+
 @api_router.get("/scrape/jobs/{job_id}/csv")
 async def download_csv(job_id: str):
     job = await db.scrape_jobs.find_one({"id": job_id}, {"_id": 0})
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    leads = await db.leads.find({"job_id": job_id}, {"_id": 0}).to_list(500)
+    leads = await db.leads.find({"job_id": job_id}, {"_id": 0}).to_list(None)
     if not leads:
         raise HTTPException(status_code=404, detail="No leads found")
 
-    output = io.StringIO()
+    output = io.StringIO(newline="")
     fieldnames = [
         "name", "address", "phone", "website", "email",
         "rating", "review_count", "lead_score", "pipeline_status", "score_reasons",
@@ -2119,7 +2138,7 @@ async def download_csv(job_id: str):
     for lead in leads:
         review = lead.get("review_analysis") or {}
         opportunities = review.get("service_opportunities", [])
-        writer.writerow({
+        row = {
             "name": lead.get("name", ""),
             "address": lead.get("address", ""),
             "phone": lead.get("phone", ""),
@@ -2133,10 +2152,11 @@ async def download_csv(job_id: str):
             "pain_points": "; ".join(review.get("pain_points", [])),
             "service_opportunities": "; ".join([o["service"] for o in opportunities]),
             "sample_quotes": " | ".join([q for o in opportunities for q in o.get("quotes", [])]),
-        })
+        }
+        writer.writerow({key: _csv_safe_cell(value) for key, value in row.items()})
 
     output.seek(0)
-    fn = f"{job.get('category', 'leads')}_{job.get('location', 'export')}.csv".replace(' ', '_').replace(',', '')
+    fn = _safe_export_filename(job.get("category"), job.get("location"))
 
     return StreamingResponse(
         io.BytesIO(output.getvalue().encode('utf-8')),
