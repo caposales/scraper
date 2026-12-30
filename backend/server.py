@@ -1,8 +1,8 @@
-from fastapi import FastAPI, APIRouter, BackgroundTasks, HTTPException, Request
+from fastapi import FastAPI, APIRouter, BackgroundTasks, HTTPException, Request, Query
 from fastapi.responses import StreamingResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from starlette.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from typing import Optional
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
@@ -61,11 +61,27 @@ class ScrapeRequest(BaseModel):
     category: str
     location: str
 
+    @field_validator("category", "location")
+    @classmethod
+    def validate_non_blank(cls, value):
+        value = (value or "").strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
 
 class ScheduleRequest(BaseModel):
     category: str
     location: str
     frequency: str  # daily, weekly, monthly
+
+    @field_validator("category", "location")
+    @classmethod
+    def validate_non_blank(cls, value):
+        value = (value or "").strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
 
 
 class ScheduleToggle(BaseModel):
@@ -75,6 +91,30 @@ class ScheduleToggle(BaseModel):
 class BatchScrapeRequest(BaseModel):
     category: str
     locations: list  # ["Spokane, WA", "Seattle, WA", "Portland, OR"]
+
+    @field_validator("category")
+    @classmethod
+    def validate_category(cls, value):
+        value = (value or "").strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("locations")
+    @classmethod
+    def validate_locations(cls, value):
+        if not isinstance(value, list):
+            raise ValueError("must be a list of locations")
+        cleaned = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("each location must be a non-empty string")
+            cleaned.append(item.strip())
+        if not cleaned:
+            raise ValueError("At least one location required")
+        if len(cleaned) > 10:
+            raise ValueError("Maximum 10 locations per batch")
+        return cleaned
 
 
 class LeadStatusUpdate(BaseModel):
@@ -2166,13 +2206,17 @@ async def get_stats():
 
 
 @api_router.get("/leads/all")
-async def get_all_leads(filter_type: str = "all", page: int = 1, per_page: int = 50):
+async def get_all_leads(
+    filter_type: str = "all",
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=100),
+):
     """Get all leads across all jobs, optionally filtered. Returns source job info."""
     query = {}
     if filter_type == "emails":
         query["email_status"] = "found"
     elif filter_type == "phones":
-        query["phone"] = {"$ne": ""}
+        query["phone"] = {"$exists": True, "$nin": ["", None]}
 
     total = await db.leads.count_documents(query)
     skip = (page - 1) * per_page
