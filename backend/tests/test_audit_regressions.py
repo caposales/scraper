@@ -205,7 +205,7 @@ class FakeCollection:
     async def count_documents(self, query):
         return sum(1 for doc in self.docs if _matches(doc, query))
 
-    async def update_one(self, query, update):
+    async def update_one(self, query, update, upsert=False):
         for index, doc in enumerate(self.docs):
             if not _matches(doc, query):
                 continue
@@ -230,8 +230,26 @@ class FakeCollection:
             return SimpleNamespace(
                 matched_count=1,
                 modified_count=0 if doc == before else 1,
+                upserted_id=None,
             )
-        return SimpleNamespace(matched_count=0, modified_count=0)
+        if not upsert:
+            return SimpleNamespace(matched_count=0, modified_count=0, upserted_id=None)
+        # Minimal upsert support for event-dedup inserts ($setOnInsert).
+        new_doc = {
+            key: copy.deepcopy(value)
+            for key, value in query.items()
+            if not isinstance(value, dict) and not key.startswith("$")
+        }
+        for field, value in update.get("$setOnInsert", {}).items():
+            _set(new_doc, field, copy.deepcopy(value))
+        for field, value in update.get("$set", {}).items():
+            _set(new_doc, field, copy.deepcopy(value))
+        self.docs.append(new_doc)
+        return SimpleNamespace(
+            matched_count=0,
+            modified_count=0,
+            upserted_id=new_doc.get("_id") or new_doc.get("provider_event_id") or "upserted",
+        )
 
     async def delete_one(self, query):
         for index, doc in enumerate(self.docs):

@@ -25,6 +25,7 @@ import traceback
 import httpx
 import asyncio
 import json
+import hashlib
 import resend
 from svix.webhooks import Webhook
 
@@ -689,6 +690,11 @@ def analyze_review_text(reviews_list):
 
 
 # --- Duplicate Detection ---
+def _normalize_duplicate_text(value):
+    """Normalize case and whitespace for duplicate comparisons."""
+    return " ".join((value or "").split()).lower()
+
+
 async def find_duplicate(lead_data, current_job_id):
     """Check if a lead already exists in another job. Match by phone or name+address."""
     identity = lead_identity_fields(lead_data)
@@ -723,16 +729,21 @@ async def find_duplicate(lead_data, current_job_id):
         )
         if not existing:
             # Fallback for any pre-migration document without normalized fields.
-            raw_name = (lead_data.get("name") or "").strip()
-            raw_address = (lead_data.get("address") or "").strip()
-            existing = await db.leads.find_one(
+            # Scan every same-name candidate rather than one arbitrary document:
+            # an unrelated business with the same name may sort first.
+            name_pattern = r"^\s*" + r"\s+".join(re.escape(part) for part in name.split()) + r"\s*$"
+            candidates = db.leads.find(
                 {
-                    "name": {"$regex": '^' + re.escape(raw_name) + '$', "$options": 'i'},
-                    "address": {"$regex": '^' + re.escape(raw_address[:20]), "$options": 'i'},
                     "job_id": {"$ne": current_job_id},
+                    "name": {"$regex": name_pattern, "$options": "i"},
                 },
-                projection,
+                {"_id": 0, "id": 1, "job_id": 1, "name": 1, "address": 1},
             )
+            async for candidate in candidates:
+                existing_name = _normalize_duplicate_text(candidate.get("name"))
+                existing_addr = _normalize_duplicate_text(candidate.get("address"))
+                if existing_name == name and address[:20] == existing_addr[:20]:
+                    return candidate
         if existing:
             return existing
 
@@ -3933,15 +3944,32 @@ async def resend_webhook(request: Request):
     lead_id = tracking["lead_id"]
     now = datetime.now(timezone.utc).isoformat()
 
-    # Store the raw event
-    await db.email_events.insert_one({
-        "id": str(uuid.uuid4()),
-        "email_id": email_id,
-        "lead_id": lead_id,
-        "event_type": event_type,
-        "data": data,
-        "received_at": now,
-    })
+    # Svix retries reuse the same message ID. Fall back to hashing the raw body
+    # so identical retries are still deduplicated when the header is absent.
+    provider_event_id = request.headers.get("svix-id") or hashlib.sha256(raw_body).hexdigest()
+    event_insert = await db.email_events.update_one(
+        {"provider_event_id": provider_event_id},
+        {"$setOnInsert": {
+            "id": str(uuid.uuid4()),
+            "provider_event_id": provider_event_id,
+            "email_id": email_id,
+            "lead_id": lead_id,
+            "event_type": event_type,
+            "data": data,
+            "received_at": now,
+        }},
+        upsert=True,
+    )
+    if event_insert.upserted_id is None:
+        logger.info(f"Duplicate Resend webhook ignored: {event_type} for {email_id}")
+        return {"status": "ignored", "reason": "duplicate event"}
+
+    lead = await db.leads.find_one(
+        {"id": lead_id},
+        {"_id": 0, "email_tracking": 1, "pipeline_status": 1, "pipeline_notes": 1},
+    )
+    if not lead:
+        return {"status": "ignored", "reason": "lead not found"}
 
     # Optimistic concurrency: retry if another event updated tracking meanwhile.
     updated = False
