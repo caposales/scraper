@@ -21,34 +21,47 @@ import {
   Users, AtSign, Target, Menu, X, ChevronRight, MessageSquareWarning,
   BarChart3, Plus, Clock, CalendarClock, Pause, Play, Phone, Sparkles, UserSearch,
   Bug, RefreshCw, ChevronDown, ChevronUp, CheckCircle2,
+  ClipboardList, GitMerge, History, Settings2, ShieldOff, XCircle, RotateCcw,
 } from "lucide-react";
 import LeadTable from "@/components/LeadTable";
+import ReviewQueueDialog from "@/components/ReviewQueueDialog";
+import DuplicatesDialog from "@/components/DuplicatesDialog";
+import AuditHistoryDialog from "@/components/AuditHistoryDialog";
+import SuppressionsDialog from "@/components/SuppressionsDialog";
+import OutreachSettingsDialog from "@/components/OutreachSettingsDialog";
+import {
+  API, errorDetail, configWarnings, filenameFromDisposition, safeDownloadFilename,
+} from "@/lib/api";
 
-const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 const OWNER_HEARTBEAT_STALE_MS = 5 * 60 * 1000;
+const JOB_TERMINAL_STATUSES = ["completed", "error", "cancelled"];
+const JOB_ACTIVE_STATUSES = [
+  "pending",
+  "scraping",
+  "extracting_emails",
+  "enriching",
+  "analyzing_reviews",
+  "investigating",
+];
 
-const errorDetail = (err, fallback) => {
-  const detail = err?.response?.data?.detail;
-  if (typeof detail === "string" && detail.trim()) return detail;
-  if (Array.isArray(detail) && detail.length) {
-    return detail.map((item) => item?.msg || JSON.stringify(item)).join("; ");
-  }
-  return fallback;
+const jobIsCancelable = (job) => {
+  if (!job || job.cancel_requested) return false;
+  if (JOB_ACTIVE_STATUSES.includes(job.status)) return true;
+  if (job.owner_status === "running" && !job.owner_cancel_requested) return true;
+  if (job.active_task) return true;
+  return false;
 };
 
-const filenameFromDisposition = (header) => {
-  if (!header) return "";
-  const utf8 = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
-  if (utf8?.[1]) {
-    try {
-      return decodeURIComponent(utf8[1].trim().replace(/^"|"$/g, ""));
-    } catch {
-      return utf8[1].trim();
-    }
-  }
-  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(header);
-  return plain?.[1]?.trim() || "";
-};
+const jobIsRetryable = (job) =>
+  !!job &&
+  ["error", "cancelled"].includes(job.status) &&
+  job.owner_status !== "running" &&
+  !job.active_task;
+
+const jobIsCancelling = (job) =>
+  !!job &&
+  (!!job.cancel_requested ||
+    (job.owner_status === "running" && !!job.owner_cancel_requested));
 
 const csvFallbackFilename = (job) => {
   const raw = `${job?.category || "leads"}_${job?.location || "export"}`;
@@ -92,6 +105,9 @@ export default function Dashboard() {
     return window.innerWidth >= 1024;
   });
   const [googlePlacesConfigured, setGooglePlacesConfigured] = useState(false);
+  const [config, setConfig] = useState(null);
+  const [configLoading, setConfigLoading] = useState(false);
+  const [configError, setConfigError] = useState(null);
   const [jobsError, setJobsError] = useState(null);
   const [statsError, setStatsError] = useState(null);
   const [statsLoaded, setStatsLoaded] = useState(false);
@@ -125,6 +141,13 @@ export default function Dashboard() {
   const [globalError, setGlobalError] = useState(null); // { message, page } | null
   const [highlightLeadId, setHighlightLeadId] = useState(null);
 
+  // Review / outreach operations dialogs
+  const [showReviewQueue, setShowReviewQueue] = useState(false);
+  const [showDuplicates, setShowDuplicates] = useState(false);
+  const [showAudit, setShowAudit] = useState(false);
+  const [showSuppressions, setShowSuppressions] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+
   const selectedJobIdRef = useRef(null);
   const ownerSnapshotRef = useRef(null);
   const highlightTimerRef = useRef(null);
@@ -132,6 +155,11 @@ export default function Dashboard() {
   const errorLogTriggerRef = useRef(null);
   const scheduleTriggerRef = useRef(null);
   const globalTriggerRef = useRef(null);
+  const reviewQueueTriggerRef = useRef(null);
+  const duplicatesTriggerRef = useRef(null);
+  const auditTriggerRef = useRef(null);
+  const suppressionsTriggerRef = useRef(null);
+  const settingsTriggerRef = useRef(null);
 
   const fetchJobs = useCallback(async () => {
     try {
@@ -183,20 +211,30 @@ export default function Dashboard() {
     }
   }, []);
 
+  const fetchConfig = useCallback(async () => {
+    setConfigLoading(true);
+    try {
+      const res = await axios.get(`${API}/config`);
+      const data = res.data || null;
+      setConfig(data);
+      setGooglePlacesConfigured(!!data?.google_places_configured);
+      setConfigError(null);
+      return data;
+    } catch (e) {
+      console.error("Failed to fetch config", e);
+      setConfigError(errorDetail(e, "Could not load outreach configuration"));
+      return null;
+    } finally {
+      setConfigLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    const checkConfig = async () => {
-      try {
-        const res = await axios.get(`${API}/config`);
-        setGooglePlacesConfigured(res.data.google_places_configured);
-      } catch (e) {
-        console.error(e);
-      }
-    };
-    checkConfig();
+    fetchConfig();
     fetchJobs();
     fetchStats();
     fetchSchedules();
-  }, [fetchJobs, fetchStats, fetchSchedules]);
+  }, [fetchConfig, fetchJobs, fetchStats, fetchSchedules]);
 
   useEffect(() => {
     fetchErrors({ silent: true });
@@ -343,16 +381,18 @@ export default function Dashboard() {
     if (prev && prev.jobId === data.id) {
       if (prev.status !== next.status) {
         fetchJobs();
-        if (["completed", "error"].includes(next.status)) fetchStats();
+        if (JOB_TERMINAL_STATUSES.includes(next.status)) fetchStats();
       }
       const ownerFinished =
-        ["completed", "failed"].includes(next.owner_status) &&
+        ["completed", "failed", "cancelled"].includes(next.owner_status) &&
         (prev.owner_status === "running" || prev.owner_run_id !== next.owner_run_id);
       if (ownerFinished) {
         if (next.owner_status === "completed") {
           toast.success(
             `Owner lookup finished — ${next.owner_found} owner${next.owner_found === 1 ? "" : "s"} found`
           );
+        } else if (next.owner_status === "cancelled") {
+          toast.info("Owner lookup cancelled");
         } else {
           toast.error("Owner lookup failed — check the job error banner");
         }
@@ -389,9 +429,21 @@ export default function Dashboard() {
     [handleJobData]
   );
 
+  // Keep polling while a job is non-terminal, or while a completed/terminal
+  // job still has a running owner lookup or a derived task in flight.
+  const selectedJobTerminal =
+    !!selectedJob && JOB_TERMINAL_STATUSES.includes(selectedJob.status);
+  const pollingActive =
+    !!selectedJobId &&
+    !(
+      selectedJobTerminal &&
+      selectedJob?.owner_status !== "running" &&
+      !selectedJob?.active_task
+    );
+
   // Poll selected job
   useEffect(() => {
-    if (!selectedJobId) return;
+    if (!pollingActive || !selectedJobId) return;
     let active = true;
 
     const poll = async () => {
@@ -416,7 +468,7 @@ export default function Dashboard() {
       active = false;
       clearInterval(interval);
     };
-  }, [selectedJobId, handleJobData]);
+  }, [pollingActive, selectedJobId, handleJobData]);
 
   const startScrape = async () => {
     if (!category.trim()) {
@@ -560,7 +612,7 @@ export default function Dashboard() {
         "";
       const filename =
         filenameFromDisposition(header) || csvFallbackFilename(selectedJob);
-      link.setAttribute("download", filename.replace(/[\\/:*?"<>|]/g, "_"));
+      link.setAttribute("download", safeDownloadFilename(filename, "leadhunter-leads.csv"));
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -608,6 +660,62 @@ export default function Dashboard() {
     }
   };
 
+  const cancelJob = async (jobId, jobLabel) => {
+    if (!jobId) return;
+    const label = jobLabel || "this";
+    if (
+      !window.confirm(
+        `Cancel the ${label} job? Work stops after the current step and completed leads are kept.`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await axios.post(`${API}/scrape/jobs/${jobId}/cancel`);
+      const status = res.data?.status;
+      toast.success(
+        status === "cancelled"
+          ? "Job cancelled"
+          : "Cancellation requested — stopping after the current step"
+      );
+      await Promise.all([refreshSelectedJob(jobId), fetchJobs(), fetchStats()]);
+    } catch (e) {
+      toast.error(errorDetail(e, "Failed to cancel job"));
+    }
+  };
+
+  const retryJob = async (jobId, jobLabel) => {
+    if (!jobId) return;
+    const label = jobLabel || "this";
+    if (
+      !window.confirm(
+        `Retry the ${label} job? A new job will be queued with the same category and location.`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await axios.post(`${API}/scrape/jobs/${jobId}/retry`);
+      const newId = res.data?.id;
+      toast.success("Retry job queued");
+      await fetchJobs();
+      fetchStats();
+      if (newId) selectJob(newId);
+    } catch (e) {
+      toast.error(errorDetail(e, "Failed to retry job"));
+    }
+  };
+
+  const handleDataChanged = useCallback(async () => {
+    await Promise.all([fetchJobs(), refreshSelectedJob(), fetchStats()]);
+  }, [fetchJobs, refreshSelectedJob, fetchStats]);
+
+  const openLeadFromQueue = (lead) => {
+    if (!lead?.id) return;
+    setShowReviewQueue(false);
+    navigateToLead(lead);
+  };
+
   const createSchedule = async () => {
     if (!category.trim() || !location.trim()) {
       toast.error("Enter both category and location first");
@@ -649,7 +757,11 @@ export default function Dashboard() {
     } catch (e) { toast.error(errorDetail(e, "Failed to delete schedule")); }
   };
 
-  const isJobActive = selectedJob && !["completed", "error"].includes(selectedJob.status);
+  const isJobActive = !!selectedJob && !JOB_TERMINAL_STATUSES.includes(selectedJob.status);
+  const canCancelSelected = jobIsCancelable(selectedJob);
+  const canRetrySelected = jobIsRetryable(selectedJob);
+  const selectedJobCancelling = jobIsCancelling(selectedJob);
+  const configWarningCount = configWarnings(config).length;
   const leads = selectedJob?.leads || [];
   const ownerStatus = selectedJob?.owner_status || null;
   const ownerHeartbeatMs = selectedJob?.owner_heartbeat
@@ -680,8 +792,10 @@ export default function Dashboard() {
     analyzing_reviews: "text-primary",
     enriching: "text-primary",
     investigating: "text-primary",
+    cancelling: "text-amber-700",
     completed: "text-emerald-700",
     error: "text-red-600",
+    cancelled: "text-amber-700",
   };
 
   const statusLabel = {
@@ -691,8 +805,10 @@ export default function Dashboard() {
     analyzing_reviews: "Analyzing Reviews...",
     enriching: "Enriching Data...",
     investigating: "Finding Owners...",
+    cancelling: "Cancelling...",
     completed: "Done",
     error: "Error",
+    cancelled: "Cancelled",
   };
 
   return (
@@ -968,6 +1084,35 @@ export default function Dashboard() {
                 <span>Using custom Playwright scraper (no API key needed)</span>
               </div>
             )}
+            <button
+              type="button"
+              data-testid="outreach-settings-btn"
+              onClick={(e) => {
+                settingsTriggerRef.current = e.currentTarget;
+                setShowSettings(true);
+                fetchConfig();
+              }}
+              className={`w-full flex items-center justify-between gap-2 p-2 border text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                configWarningCount > 0
+                  ? "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                  : "border-border bg-background text-muted-foreground hover:bg-secondary"
+              }`}
+            >
+              <span className="inline-flex items-center gap-2">
+                <Settings2 size={14} className="shrink-0" />
+                Outreach &amp; review settings
+              </span>
+              {configWarningCount > 0 && (
+                <span
+                  data-testid="config-warning-count"
+                  className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold"
+                  title={`${configWarningCount} configuration warning${configWarningCount === 1 ? "" : "s"}`}
+                >
+                  <AlertCircle size={11} />
+                  {configWarningCount}
+                </span>
+              )}
+            </button>
           </div>
 
           {/* Active Schedules */}
@@ -1097,6 +1242,14 @@ export default function Dashboard() {
                       >
                         {statusLabel[job.status] || job.status}
                       </span>
+                      {jobIsCancelling(job) && (
+                        <span
+                          data-testid={`job-cancelling-${job.id}`}
+                          className="text-[10px] font-mono text-amber-700"
+                        >
+                          cancelling…
+                        </span>
+                      )}
                       {job.total_leads > 0 && (
                         <span className="text-[10px] text-muted-foreground font-mono">
                           {job.total_leads} leads
@@ -1105,6 +1258,46 @@ export default function Dashboard() {
                     </div>
                   </button>
                   <div className="flex items-center gap-0.5 shrink-0">
+                    {jobIsCancelable(job) && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            data-testid={`cancel-job-${job.id}`}
+                            aria-label={`Cancel job ${job.category} in ${job.location}`}
+                            title="Cancel job"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              cancelJob(job.id, `${job.category} in ${job.location}`);
+                            }}
+                            className="h-8 w-8 inline-flex items-center justify-center text-muted-foreground opacity-70 group-hover:opacity-100 hover:opacity-100 hover:text-amber-700 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary transition-all"
+                          >
+                            <XCircle size={13} />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent>Cancel job</TooltipContent>
+                      </Tooltip>
+                    )}
+                    {jobIsRetryable(job) && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            data-testid={`retry-job-${job.id}`}
+                            aria-label={`Retry job ${job.category} in ${job.location}`}
+                            title="Retry job"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              retryJob(job.id, `${job.category} in ${job.location}`);
+                            }}
+                            className="h-8 w-8 inline-flex items-center justify-center text-muted-foreground opacity-70 group-hover:opacity-100 hover:opacity-100 hover:text-primary focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary transition-all"
+                          >
+                            <RotateCcw size={13} />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent>Retry job</TooltipContent>
+                      </Tooltip>
+                    )}
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <button
@@ -1396,6 +1589,144 @@ export default function Dashboard() {
                     </TooltipTrigger>
                     <TooltipContent>Export leads to CSV</TooltipContent>
                   </Tooltip>
+
+                  <span className="mx-0.5 h-5 w-px bg-border hidden sm:block" aria-hidden="true" />
+
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        data-testid="review-queue-open-btn"
+                        variant="outline"
+                        size="sm"
+                        onClick={(e) => {
+                          reviewQueueTriggerRef.current = e.currentTarget;
+                          setShowReviewQueue(true);
+                        }}
+                        className="h-9 lg:h-7 text-xs font-body rounded-sm"
+                      >
+                        <ClipboardList size={13} className="mr-1.5" />
+                        Review Queue
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>Triage leads that need an owner review</TooltipContent>
+                  </Tooltip>
+
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        data-testid="duplicates-open-btn"
+                        variant="outline"
+                        size="sm"
+                        onClick={(e) => {
+                          duplicatesTriggerRef.current = e.currentTarget;
+                          setShowDuplicates(true);
+                        }}
+                        className="h-9 lg:h-7 text-xs font-body rounded-sm"
+                      >
+                        <GitMerge size={13} className="mr-1.5" />
+                        Duplicates
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>Review and merge duplicate leads</TooltipContent>
+                  </Tooltip>
+
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        data-testid="audit-open-btn"
+                        variant="outline"
+                        size="sm"
+                        onClick={(e) => {
+                          auditTriggerRef.current = e.currentTarget;
+                          setShowAudit(true);
+                        }}
+                        className="h-9 lg:h-7 text-xs font-body rounded-sm"
+                      >
+                        <History size={13} className="mr-1.5" />
+                        Audit
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>Browse the audit trail for this job or every job</TooltipContent>
+                  </Tooltip>
+
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        data-testid="suppressions-open-btn"
+                        variant="outline"
+                        size="sm"
+                        onClick={(e) => {
+                          suppressionsTriggerRef.current = e.currentTarget;
+                          setShowSuppressions(true);
+                        }}
+                        className="h-9 lg:h-7 text-xs font-body rounded-sm"
+                      >
+                        <ShieldOff size={13} className="mr-1.5" />
+                        Suppressions
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>View suppressed email addresses (masked)</TooltipContent>
+                  </Tooltip>
+
+                  {canCancelSelected && (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          type="button"
+                          data-testid="cancel-selected-job-btn"
+                          variant="outline"
+                          size="sm"
+                          onClick={() =>
+                            cancelJob(
+                              selectedJob.id,
+                              `${selectedJob.category} in ${selectedJob.location}`
+                            )
+                          }
+                          className="h-9 lg:h-7 text-xs font-body rounded-sm text-amber-700 border-amber-300 hover:bg-amber-50 hover:text-amber-800"
+                        >
+                          <XCircle size={13} className="mr-1.5" />
+                          {isJobActive
+                            ? "Cancel job"
+                            : ownerStatus === "running"
+                            ? "Cancel lookup"
+                            : "Cancel task"}
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        {isJobActive
+                          ? "Stop this job after the current step"
+                          : "Stop the running background task for this job"}
+                      </TooltipContent>
+                    </Tooltip>
+                  )}
+
+                  {canRetrySelected && (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          type="button"
+                          data-testid="retry-selected-job-btn"
+                          variant="outline"
+                          size="sm"
+                          onClick={() =>
+                            retryJob(
+                              selectedJob.id,
+                              `${selectedJob.category} in ${selectedJob.location}`
+                            )
+                          }
+                          className="h-9 lg:h-7 text-xs font-body rounded-sm"
+                        >
+                          <RotateCcw size={13} className="mr-1.5" />
+                          Retry job
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>Queue a fresh job with the same category and location</TooltipContent>
+                    </Tooltip>
+                  )}
                 </div>
               </div>
 
@@ -1410,6 +1741,14 @@ export default function Dashboard() {
                     <span className="text-xs text-muted-foreground font-body">
                       {statusLabel[selectedJob.status]} {selectedJob.progress}%
                     </span>
+                    {selectedJobCancelling && (
+                      <span
+                        data-testid="cancel-requested-indicator"
+                        className="text-[11px] font-medium text-amber-700"
+                      >
+                        Cancel requested — finishing the current step…
+                      </span>
+                    )}
                     <div className="flex-1">
                       <Progress
                         value={selectedJob.progress}
@@ -1438,6 +1777,14 @@ export default function Dashboard() {
                           </span>
                         )}
                         <span className="text-[11px] font-mono">{ownerProgress}%</span>
+                        {selectedJob.owner_cancel_requested && (
+                          <span
+                            data-testid="owner-cancel-requested"
+                            className="text-[11px] font-medium text-amber-700"
+                          >
+                            Cancel requested — finishing the current lead…
+                          </span>
+                        )}
                       </div>
                       <Progress
                         value={ownerProgress}
@@ -1457,18 +1804,27 @@ export default function Dashboard() {
                       </span>
                     </div>
                   )}
-                  {(ownerStatus === "completed" || ownerStatus === "failed") && (
+                  {(ownerStatus === "completed" ||
+                    ownerStatus === "failed" ||
+                    ownerStatus === "cancelled") && (
                     <div
                       data-testid="owner-summary"
+                      data-owner-status={ownerStatus}
                       className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground"
                     >
                       <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
                         {ownerStatus === "completed" ? (
                           <CheckCircle2 size={13} className="text-emerald-600" />
+                        ) : ownerStatus === "cancelled" ? (
+                          <XCircle size={13} className="text-amber-600" />
                         ) : (
                           <AlertCircle size={13} className="text-red-600" />
                         )}
-                        {ownerStatus === "completed" ? "Owner lookup complete" : "Owner lookup failed"}
+                        {ownerStatus === "completed"
+                          ? "Owner lookup complete"
+                          : ownerStatus === "cancelled"
+                          ? "Owner lookup cancelled"
+                          : "Owner lookup failed"}
                       </span>
                       <span>{ownerFound} found</span>
                       <span>{ownerDone} checked</span>
@@ -1482,7 +1838,9 @@ export default function Dashboard() {
                       )}
                     </div>
                   )}
-                  {(ownerStatus === "completed" || ownerStatus === "failed") && selectedJob.owner_error && (
+                  {(ownerStatus === "completed" || ownerStatus === "failed") &&
+                    !selectedJob.owner_cancel_requested &&
+                    selectedJob.owner_error && (
                     <div
                       role={ownerStatus === "failed" ? "alert" : "status"}
                       data-testid="owner-error-banner"
@@ -1496,6 +1854,18 @@ export default function Dashboard() {
                       <span className="break-words">{selectedJob.owner_error}</span>
                     </div>
                   )}
+                  {selectedJob.owner_cancel_requested &&
+                    ownerStatus === "running" &&
+                    selectedJob.owner_error && (
+                      <div
+                        role="status"
+                        data-testid="owner-cancel-note"
+                        className="p-2 border border-amber-200 bg-amber-50 text-xs text-amber-800 flex items-start gap-2"
+                      >
+                        <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                        <span className="break-words">{selectedJob.owner_error}</span>
+                      </div>
+                    )}
                 </div>
               )}
 
@@ -1531,6 +1901,73 @@ export default function Dashboard() {
                 </div>
               )}
 
+              {/* Cancelled job banner */}
+              {selectedJob.status === "cancelled" && (
+                <div
+                  data-testid="job-cancelled-banner"
+                  className="mx-4 mt-2 p-2.5 border border-amber-300 bg-amber-50 text-xs text-amber-900 flex flex-wrap items-start gap-2"
+                >
+                  <XCircle size={14} className="shrink-0 mt-0.5" />
+                  <div className="flex-1 min-w-0">
+                    <div className="font-semibold">Job cancelled</div>
+                    <div className="font-mono whitespace-pre-wrap break-words mt-0.5">
+                      {selectedJob.error_message || "Cancelled by user"}
+                    </div>
+                    {selectedJob.cancelled_at && (
+                      <div className="text-[10px] font-mono text-amber-700 mt-1">
+                        Cancelled at {new Date(selectedJob.cancelled_at).toLocaleString()}
+                      </div>
+                    )}
+                  </div>
+                  {canRetrySelected && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="job-cancelled-retry-btn"
+                      onClick={() =>
+                        retryJob(
+                          selectedJob.id,
+                          `${selectedJob.category} in ${selectedJob.location}`
+                        )
+                      }
+                      className="h-7 text-xs font-body rounded-sm shrink-0"
+                    >
+                      <RotateCcw size={12} className="mr-1.5" />
+                      Retry job
+                    </Button>
+                  )}
+                </div>
+              )}
+
+              {/* Non-fatal task cancellation / warning banner */}
+              {selectedJob.status !== "cancelled" &&
+                (selectedJob.last_task_cancelled || selectedJob.warning_message) && (
+                  <div
+                    data-testid="job-warning-banner"
+                    role="status"
+                    className="mx-4 mt-2 p-2.5 border border-amber-200 bg-amber-50 text-xs text-amber-800 flex items-start gap-2"
+                  >
+                    <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                    <div className="flex-1 min-w-0">
+                      <div className="font-semibold">
+                        {selectedJob.last_task_cancelled
+                          ? "Background task cancelled"
+                          : "Job warning"}
+                      </div>
+                      <div className="whitespace-pre-wrap break-words mt-0.5">
+                        {selectedJob.warning_message ||
+                          "The last background task was cancelled before it finished. Completed work was kept."}
+                      </div>
+                      {selectedJob.task_cancelled_at && (
+                        <div className="text-[10px] font-mono text-amber-700 mt-1">
+                          {new Date(selectedJob.task_cancelled_at).toLocaleString()}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
               {/* Table */}
               <div className="flex-1 overflow-auto custom-scrollbar">
                 {isJobActive && leads.length === 0 ? (
@@ -1548,6 +1985,9 @@ export default function Dashboard() {
                     onLeadRefresh={() => refreshSelectedJob(selectedJob.id)}
                     onInvestigateSelected={investigateSelected}
                     ownerRunning={ownerRunning}
+                    jobId={selectedJob.id}
+                    currentJob={selectedJob}
+                    config={config}
                   />
                 )}
               </div>
@@ -2020,6 +2460,55 @@ export default function Dashboard() {
           </div>
         </DialogContent>
       </Dialog>
+
+      {/* Review Queue Dialog */}
+      <ReviewQueueDialog
+        open={showReviewQueue}
+        onOpenChange={setShowReviewQueue}
+        currentJobId={selectedJobId}
+        currentJob={selectedJob}
+        onOpenLead={openLeadFromQueue}
+        onDataChanged={handleDataChanged}
+        returnFocusRef={reviewQueueTriggerRef}
+      />
+
+      {/* Duplicates Dialog */}
+      <DuplicatesDialog
+        open={showDuplicates}
+        onOpenChange={setShowDuplicates}
+        currentJobId={selectedJobId}
+        currentJob={selectedJob}
+        onRefresh={handleDataChanged}
+        returnFocusRef={duplicatesTriggerRef}
+      />
+
+      {/* Audit History Dialog */}
+      <AuditHistoryDialog
+        open={showAudit}
+        onOpenChange={setShowAudit}
+        currentJobId={selectedJobId}
+        currentJob={selectedJob}
+        returnFocusRef={auditTriggerRef}
+      />
+
+      {/* Email Suppressions Dialog */}
+      <SuppressionsDialog
+        open={showSuppressions}
+        onOpenChange={setShowSuppressions}
+        returnFocusRef={suppressionsTriggerRef}
+        onRefreshConfig={fetchConfig}
+      />
+
+      {/* Outreach & Review Settings Dialog */}
+      <OutreachSettingsDialog
+        open={showSettings}
+        onOpenChange={setShowSettings}
+        config={config}
+        configLoading={configLoading}
+        configError={configError || ""}
+        onRefresh={fetchConfig}
+        returnFocusRef={settingsTriggerRef}
+      />
     </TooltipProvider>
   );
 }

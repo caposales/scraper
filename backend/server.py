@@ -1,5 +1,5 @@
 from fastapi import FastAPI, APIRouter, BackgroundTasks, HTTPException, Request
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.responses import StreamingResponse, JSONResponse, HTMLResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from starlette.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, field_validator
@@ -17,6 +17,7 @@ from logging.handlers import RotatingFileHandler
 import re
 import io
 import csv
+import difflib
 import hashlib
 import html
 import tempfile
@@ -26,6 +27,7 @@ import httpx
 import asyncio
 import json
 import hashlib
+import secrets
 import resend
 from svix.webhooks import Webhook
 
@@ -44,6 +46,14 @@ if RESEND_API_KEY:
     resend.api_key = RESEND_API_KEY
 
 RESEND_WEBHOOK_SECRET = os.environ.get('RESEND_WEBHOOK_SECRET', '')
+REVIEW_PROVIDER_URL = os.environ.get('REVIEW_PROVIDER_URL', '').strip()
+REVIEW_PROVIDER_API_KEY = os.environ.get('REVIEW_PROVIDER_API_KEY', '').strip()
+REVIEW_PROVIDER_NAME = os.environ.get('REVIEW_PROVIDER_NAME', '').strip()
+PUBLIC_BASE_URL = (
+    os.environ.get('PUBLIC_BASE_URL', '').strip()
+    or os.environ.get('PUBLIC_API_URL', '').strip()
+)
+OUTREACH_REPLY_TO = os.environ.get('OUTREACH_REPLY_TO', '').strip()
 
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
@@ -470,6 +480,210 @@ class ClientErrorRequest(BaseModel):
     def _validate_source(cls, value):
         if value is not None and len(value) > 200:
             raise ValueError('must be 200 characters or fewer')
+        return value
+
+
+class OwnerReviewRequest(BaseModel):
+    action: str
+    note: Optional[str] = ''
+    reviewer: Optional[str] = ''
+    owner_name: Optional[str] = ''
+    owner_title: Optional[str] = ''
+    email: Optional[str] = ''
+    phone: Optional[str] = ''
+    linkedin_url: Optional[str] = ''
+    evidence: Optional[str] = ''
+    evidence_url: Optional[str] = ''
+    confidence: Optional[str] = ''
+
+    @field_validator('action')
+    @classmethod
+    def _validate_action(cls, value):
+        value = (value or '').strip().lower()
+        if value not in ('approve', 'reject', 'needs_review', 'override', 'reset'):
+            raise ValueError('must be approve, reject, needs_review, override, or reset')
+        return value
+
+    @field_validator('note')
+    @classmethod
+    def _validate_review_note(cls, value):
+        value = (value or '').strip()
+        if len(value) > 2000:
+            raise ValueError('must be 2000 characters or fewer')
+        return value
+
+    @field_validator('reviewer', 'owner_name', 'owner_title', 'email', 'phone', 'linkedin_url', 'evidence', 'evidence_url', 'confidence')
+    @classmethod
+    def _validate_review_fields(cls, value, info):
+        value = (value or '').strip()
+        limits = {
+            'reviewer': 120,
+            'owner_name': 160,
+            'owner_title': 160,
+            'email': 254,
+            'phone': 60,
+            'linkedin_url': 500,
+            'evidence': 2000,
+            'evidence_url': 1000,
+            'confidence': 20,
+        }
+        limit = limits.get(info.field_name, 500)
+        if len(value) > limit:
+            raise ValueError(f'must be {limit} characters or fewer')
+        if info.field_name in ('linkedin_url', 'evidence_url') and value and not re.match(r'^https?://', value, re.IGNORECASE):
+            raise ValueError('must be an http(s) URL')
+        if info.field_name == 'email' and value and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[A-Za-z]{2,}', value):
+            raise ValueError('must be a valid email address')
+        return value
+
+
+class LeadExportRequest(BaseModel):
+    job_id: Optional[str] = None
+    lead_ids: Optional[list[str]] = None
+    all_jobs: bool = False
+    search: Optional[str] = ''
+    score_filter: Optional[str] = 'all'
+    email_filter: Optional[str] = 'all'
+    site_filter: Optional[str] = 'all'
+    status_filter: Optional[str] = 'all'
+    sort_field: Optional[str] = 'lead_score'
+    sort_dir: Optional[str] = 'desc'
+    filename_prefix: Optional[str] = 'leadhunter'
+
+    @field_validator('lead_ids')
+    @classmethod
+    def _validate_export_ids(cls, value):
+        if value is None:
+            return None
+        if len(value) > 5000:
+            raise ValueError('at most 5000 lead IDs may be exported at once')
+        cleaned = []
+        seen = set()
+        for lead_id in value:
+            lead_id = (lead_id or '').strip()
+            if not lead_id or lead_id in seen:
+                continue
+            seen.add(lead_id)
+            cleaned.append(lead_id)
+        return cleaned
+
+    @field_validator('score_filter')
+    @classmethod
+    def _validate_score_filter(cls, value):
+        value = (value or 'all').strip().lower()
+        if value not in ('all', 'hot', 'warm', 'cold'):
+            raise ValueError('must be all, hot, warm, or cold')
+        return value
+
+    @field_validator('email_filter')
+    @classmethod
+    def _validate_email_filter(cls, value):
+        value = (value or 'all').strip().lower()
+        if value not in ('all', 'found', 'missing'):
+            raise ValueError('must be all, found, or missing')
+        return value
+
+    @field_validator('site_filter')
+    @classmethod
+    def _validate_site_filter(cls, value):
+        value = (value or 'all').strip().lower()
+        if value not in ('all', 'has', 'none'):
+            raise ValueError('must be all, has, or none')
+        return value
+
+    @field_validator('status_filter')
+    @classmethod
+    def _validate_status_filter(cls, value):
+        value = (value or 'all').strip().lower()
+        if value not in ('all', 'new', 'contacted', 'interested', 'closed_won', 'closed_lost'):
+            raise ValueError('must be all or a valid pipeline status')
+        return value
+
+    @field_validator('sort_field')
+    @classmethod
+    def _validate_sort_field(cls, value):
+        value = (value or 'lead_score').strip().lower()
+        if value not in ('lead_score', 'name', 'rating', 'review_count', 'created_at'):
+            raise ValueError('must be lead_score, name, rating, review_count, or created_at')
+        return value
+
+    @field_validator('sort_dir')
+    @classmethod
+    def _validate_sort_dir(cls, value):
+        value = (value or 'desc').strip().lower()
+        if value not in ('asc', 'desc'):
+            raise ValueError('must be asc or desc')
+        return value
+
+    @field_validator('filename_prefix')
+    @classmethod
+    def _validate_filename_prefix(cls, value):
+        value = re.sub(r'[^A-Za-z0-9_-]+', '-', (value or 'leadhunter').strip()).strip('-')
+        return value[:40] or 'leadhunter'
+
+
+class DuplicateResolutionGroup(BaseModel):
+    primary_lead_id: str
+    duplicate_lead_ids: list[str]
+
+    @field_validator('primary_lead_id')
+    @classmethod
+    def _validate_primary(cls, value):
+        value = (value or '').strip()
+        if not value:
+            raise ValueError('primary_lead_id is required')
+        return value
+
+    @field_validator('duplicate_lead_ids')
+    @classmethod
+    def _validate_duplicates(cls, value):
+        cleaned = []
+        seen = set()
+        for lead_id in value:
+            lead_id = (lead_id or '').strip()
+            if not lead_id or lead_id in seen:
+                continue
+            seen.add(lead_id)
+            cleaned.append(lead_id)
+        if not cleaned:
+            raise ValueError('At least one duplicate lead ID is required')
+        if len(cleaned) > 200:
+            raise ValueError('At most 200 duplicates may be merged at once')
+        return cleaned
+
+
+class DuplicateResolveRequest(BaseModel):
+    groups: list[DuplicateResolutionGroup]
+    dry_run: bool = False
+
+    @field_validator('groups')
+    @classmethod
+    def _validate_groups(cls, value):
+        if not value:
+            raise ValueError('At least one duplicate group is required')
+        if len(value) > 100:
+            raise ValueError('At most 100 groups may be resolved at once')
+        return value
+
+
+class LeadOptOutRequest(BaseModel):
+    reason: Optional[str] = 'manual'
+    note: Optional[str] = ''
+
+    @field_validator('reason')
+    @classmethod
+    def _validate_reason(cls, value):
+        value = (value or 'manual').strip().lower()
+        if value not in ('manual', 'unsubscribe'):
+            raise ValueError('must be manual or unsubscribe')
+        return value
+
+    @field_validator('note')
+    @classmethod
+    def _validate_note(cls, value):
+        value = (value or '').strip()
+        if len(value) > 500:
+            raise ValueError('must be 500 characters or fewer')
         return value
 
 
@@ -2273,6 +2487,8 @@ async def claim_owner_run(job_id, force=False):
             'owner_error': None,
             'owner_run_id': run_id,
             'owner_force': bool(force),
+            'owner_cancel_requested': False,
+            'owner_cancelled_at': None,
         }},
     )
     return run_id if result.modified_count == 1 else None
@@ -2298,15 +2514,19 @@ async def run_owner_investigation(job_id: str, lead_ids: list = None, force: boo
         query['id'] = {'$in': lead_ids}
     leads = await db.leads.find(query, {'_id': 0}).to_list(None)
 
+    override_leads = [lead for lead in leads if _owner_review_has_override(lead)]
+    runnable_leads = [lead for lead in leads if not _owner_review_has_override(lead)]
+
     def is_found(lead):
         owner = lead.get('owner_info') or {}
         return owner.get('status') == 'found' and bool(owner.get('owner_name'))
 
     if force:
-        leads_to_run = leads
-        existing_found = 0
+        # Manually reviewed owners are never overwritten, even by a force rerun.
+        leads_to_run = runnable_leads
+        existing_found = len(override_leads)
     else:
-        leads_to_run = [lead for lead in leads if not is_found(lead)]
+        leads_to_run = [lead for lead in runnable_leads if not is_found(lead)]
         existing_found = len(leads) - len(leads_to_run)
 
     total = len(leads_to_run)
@@ -2344,6 +2564,7 @@ async def run_owner_investigation(job_id: str, lead_ids: list = None, force: boo
     timeout = httpx.Timeout(OWNER_FETCH_TIMEOUT, connect=min(4.0, OWNER_FETCH_TIMEOUT))
     state = {'done': 0, 'found': existing_found, 'errors': 0}
     state_lock = asyncio.Lock()
+    cancel_state = {'requested': False}
 
     try:
         async with httpx.AsyncClient(
@@ -2354,6 +2575,9 @@ async def run_owner_investigation(job_id: str, lead_ids: list = None, force: boo
         ) as client:
             async def process(lead):
                 lead_name = lead.get('name', '')
+                if cancel_state['requested'] or await _owner_cancel_requested(job_id):
+                    cancel_state['requested'] = True
+                    return
                 try:
                     result = await asyncio.wait_for(
                         investigate_lead(lead, location, client),
@@ -2365,21 +2589,31 @@ async def run_owner_investigation(job_id: str, lead_ids: list = None, force: boo
                     logger.warning(f"Owner lookup failed for {lead_name}: {exc}")
                     result = _owner_error_info(f"{type(exc).__name__}: {str(exc)[:200]}")
 
+                saved = False
                 try:
-                    await db.leads.update_one(
-                        {'id': lead['id'], 'job_id': job_id},
+                    # Never clobber a review override that arrives while the lookup runs.
+                    update = await db.leads.update_one(
+                        {
+                            'id': lead['id'],
+                            'job_id': job_id,
+                            '$or': [
+                                {'owner_review.override': {'$exists': False}},
+                                {'owner_review.override': None},
+                            ],
+                        },
                         {'$set': {'owner_info': result}},
                     )
+                    saved = bool(update.matched_count)
                 except Exception as exc:
                     logger.warning(f"Could not save owner info for {lead_name}: {exc}")
 
-                if result.get('owner_name'):
+                if saved and result.get('owner_name'):
                     logger.info(f"Found owner for {lead_name}: {result['owner_name']} ({result.get('confidence')})")
                 async with state_lock:
                     state['done'] += 1
-                    if result.get('owner_name'):
+                    if saved and result.get('owner_name'):
                         state['found'] += 1
-                    if result.get('status') == 'error':
+                    if saved and result.get('status') == 'error':
                         state['errors'] += 1
                     progress = int((state['done'] / max(total, 1)) * 100)
                     await db.scrape_jobs.update_one(
@@ -2398,6 +2632,36 @@ async def run_owner_investigation(job_id: str, lead_ids: list = None, force: boo
                     await process(lead)
 
             await asyncio.gather(*(worker(lead) for lead in leads_to_run))
+
+        if not cancel_state['requested']:
+            cancel_state['requested'] = await _owner_cancel_requested(job_id)
+        if cancel_state['requested']:
+            cancelled_now = datetime.now(timezone.utc).isoformat()
+            await db.scrape_jobs.update_one(
+                {'id': job_id, 'owner_run_id': run_id},
+                {'$set': {
+                    'owner_status': 'cancelled',
+                    'owner_progress': int((state['done'] / max(total, 1)) * 100),
+                    'owner_done': state['done'],
+                    'owner_found': state['found'],
+                    'owner_errors': state['errors'],
+                    'owner_completed_at': cancelled_now,
+                    'owner_cancelled_at': cancelled_now,
+                    'owner_cancel_requested': False,
+                    'owner_heartbeat': cancelled_now,
+                    'owner_error': 'Cancelled by user',
+                }},
+            )
+            await record_audit_event(
+                'owner.investigation.cancelled',
+                f'Owner investigation cancelled after {state["done"]} of {total} leads',
+                job_id=job_id,
+                entity_type='job',
+                entity_id=job_id,
+                details={'checked': state['done'], 'total': total},
+            )
+            logger.info(f"Owner investigation {job_id} cancelled by user after {state['done']} lead(s)")
+            return
 
         summary_error = None
         if state['errors']:
@@ -2449,6 +2713,7 @@ async def run_scrape_job(job_id: str, category: str, location: str):
     stage = "initialize"
     search_url = f"https://www.google.com/maps/search/{quote(f'{category} in {location}')}"
     try:
+        await _raise_if_job_cancelled(job_id)
         await db.scrape_jobs.update_one(
             {"id": job_id},
             {"$set": {
@@ -2477,6 +2742,7 @@ async def run_scrape_job(job_id: str, category: str, location: str):
             stage = "navigate_maps"
             logger.info(f"Navigating to Google Maps: {search_url}")
             search = await load_maps_search(page, search_url)
+            await _raise_if_job_cancelled(job_id)
 
             await db.scrape_jobs.update_one(
                 {"id": job_id}, {"$set": {"progress": 10}}
@@ -2485,6 +2751,7 @@ async def run_scrape_job(job_id: str, category: str, location: str):
             if search["has_feed"]:
                 stage = "collect_feed"
                 scrolls_done = await scroll_feed(page, max_scrolls=12)
+                await _raise_if_job_cancelled(job_id)
                 logger.info(f"Completed {scrolls_done} feed scroll passes")
 
                 await db.scrape_jobs.update_one(
@@ -2509,9 +2776,12 @@ async def run_scrape_job(job_id: str, category: str, location: str):
                 # Visit each listing for full details
                 stage = "load_details"
                 for idx, listing in enumerate(listings):
+                    await _raise_if_job_cancelled(job_id)
                     try:
                         result = await extract_listing_result(page, listing, location)
                         results.append(result)
+                    except JobCancelled:
+                        raise
                     except Exception as e:
                         await record_error(
                             "scrape",
@@ -2554,6 +2824,7 @@ async def run_scrape_job(job_id: str, category: str, location: str):
             await browser.close()
 
         stage = "save_leads"
+        await _raise_if_job_cancelled(job_id)
         results = dedupe_scrape_results(results)
 
         # Save leads to DB with duplicate detection
@@ -2607,6 +2878,10 @@ async def run_scrape_job(job_id: str, category: str, location: str):
         )
         logger.info(f"Scrape job {job_id} done: {len(leads)} leads")
 
+    except JobCancelled:
+        await _finalize_cancelled_scrape_job(job_id, f"Scrape job {job_id} cancelled by user")
+        logger.info(f"Scrape job {job_id} cancelled by user")
+        return
     except Exception as e:
         error_id = None
         try:
@@ -2643,6 +2918,7 @@ async def run_scrape_job_places_api(job_id: str, category: str, location: str):
     stage = "initialize"
     error_id = None
     try:
+        await _raise_if_job_cancelled(job_id)
         await db.scrape_jobs.update_one(
             {"id": job_id},
             {"$set": {
@@ -2680,6 +2956,7 @@ async def run_scrape_job_places_api(job_id: str, category: str, location: str):
         leads = []
         seen_place_identities = set()
         for place in all_places:
+            await _raise_if_job_cancelled(job_id)
             place_id = place.get("id", "")
             lead_data = {
                 "name": place.get("displayName", {}).get("text", ""),
@@ -2689,6 +2966,7 @@ async def run_scrape_job_places_api(job_id: str, category: str, location: str):
                 "rating": place.get("rating"),
                 "review_count": place.get("userRatingCount"),
                 "place_url": f"https://www.google.com/maps/place/?q=place_id:{place_id}" if place_id else "",
+                "place_id": place_id,
             }
             identity = scrape_result_identity(lead_data)
             if identity and identity in seen_place_identities:
@@ -2723,6 +3001,8 @@ async def run_scrape_job_places_api(job_id: str, category: str, location: str):
                 "lead_score": score,
                 "score_reasons": reasons,
                 "review_analysis": review_analysis,
+                "reviews": formatted if api_reviews else [],
+                "reviews_source": "google_places" if api_reviews else "",
                 "pipeline_status": "new",
                 "pipeline_updated_at": None,
                 "pipeline_notes": "",
@@ -2739,6 +3019,7 @@ async def run_scrape_job_places_api(job_id: str, category: str, location: str):
 
         if leads:
             stage = "save_leads"
+            await _raise_if_job_cancelled(job_id)
             await db.leads.insert_many(leads)
 
         await db.scrape_jobs.update_one(
@@ -2754,6 +3035,10 @@ async def run_scrape_job_places_api(job_id: str, category: str, location: str):
         )
         logger.info(f"Places API job {job_id} done: {len(leads)} leads")
 
+    except JobCancelled:
+        await _finalize_cancelled_scrape_job(job_id, f"Scrape job {job_id} (Places API) cancelled by user")
+        logger.info(f"Places API job {job_id} cancelled by user")
+        return
     except Exception as e:
         logger.error(f"Places API job {job_id} failed: {e}")
         try:
@@ -2941,6 +3226,9 @@ async def claim_derived_run(job_id, task):
             'active_task': task,
             'active_run_id': run_id,
             'active_started_at': now.isoformat(),
+            'cancel_requested': False,
+            'cancel_requested_at': None,
+            'last_task_cancelled': False,
         }},
     )
     return run_id if result.modified_count == 1 else None
@@ -2968,6 +3256,7 @@ async def run_email_extraction(job_id: str, run_id: str = None):
         if not job:
             logger.warning(f"Email extraction requested for missing job {job_id}")
             return
+        await _raise_if_job_cancelled(job_id)
         await db.scrape_jobs.update_one(
             job_filter,
             {"$set": {
@@ -2995,6 +3284,7 @@ async def run_email_extraction(job_id: str, run_id: str = None):
             page.set_default_timeout(12000)
 
             for idx, lead in enumerate(leads):
+                await _raise_if_job_cancelled(job_id)
                 email = None
                 website = lead.get("website", "")
                 name = lead.get("name", "")
@@ -3055,6 +3345,13 @@ async def run_email_extraction(job_id: str, run_id: str = None):
             }}
         )
         logger.info(f"Email extraction {job_id}: {emails_found} found out of {total}")
+    except JobCancelled:
+        await _finalize_cancelled_derived_task(
+            job_id, job_filter, task,
+            f"Email extraction {job_id} cancelled by user; leads preserved",
+        )
+        logger.info(f"Email extraction {job_id} cancelled by user")
+        return
     except Exception as e:
         logger.error(f"Email extraction {job_id} failed: {e}")
         error_id = None
@@ -3103,6 +3400,7 @@ async def run_data_enrichment(job_id: str, run_id: str = None):
         if not job:
             logger.warning(f"Enrichment requested for missing job {job_id}")
             return
+        await _raise_if_job_cancelled(job_id)
         await db.scrape_jobs.update_one(
             job_filter,
             {"$set": {
@@ -3133,6 +3431,7 @@ async def run_data_enrichment(job_id: str, run_id: str = None):
             page.set_default_timeout(12000)
 
             for idx, lead in enumerate(leads):
+                await _raise_if_job_cancelled(job_id)
                 name = lead.get("name", "")
                 needs_website = not lead.get("website")
                 needs_phone = not lead.get("phone")
@@ -3173,6 +3472,8 @@ async def run_data_enrichment(job_id: str, run_id: str = None):
                         enriched_count += 1
                         logger.info(f"Enriched {name}: {list(updates.keys())}")
 
+                except JobCancelled:
+                    raise
                 except Exception as e:
                     logger.warning(f"Enrichment failed for {name}: {e}")
 
@@ -3196,6 +3497,13 @@ async def run_data_enrichment(job_id: str, run_id: str = None):
             }}
         )
         logger.info(f"Enrichment {job_id} done: {enriched_count} leads updated")
+    except JobCancelled:
+        await _finalize_cancelled_derived_task(
+            job_id, job_filter, task,
+            f"Enrichment {job_id} cancelled by user; leads preserved",
+        )
+        logger.info(f"Enrichment {job_id} cancelled by user")
+        return
     except Exception as e:
         logger.error(f"Enrichment {job_id} failed: {e}")
         error_id = None
@@ -3244,6 +3552,7 @@ async def run_review_analysis(job_id: str, run_id: str = None):
         if not job:
             logger.warning(f"Review analysis requested for missing job {job_id}")
             return
+        await _raise_if_job_cancelled(job_id)
         await db.scrape_jobs.update_one(
             job_filter,
             {"$set": {
@@ -3270,6 +3579,7 @@ async def run_review_analysis(job_id: str, run_id: str = None):
             page.set_default_timeout(12000)
 
             for idx, lead in enumerate(leads):
+                await _raise_if_job_cancelled(job_id)
                 place_url = lead.get("place_url", "")
                 existing_analysis = lead.get("review_analysis") or {}
                 has_completed_analysis = existing_analysis.get("status") == "completed"
@@ -3308,6 +3618,8 @@ async def run_review_analysis(job_id: str, run_id: str = None):
                             }}
                         )
 
+                    except JobCancelled:
+                        raise
                     except Exception as e:
                         logger.warning(f"Review analysis lead {lead['id']}: {e}")
                         # Keep a previously completed analysis rather than replacing
@@ -3338,6 +3650,13 @@ async def run_review_analysis(job_id: str, run_id: str = None):
             }},
         )
         logger.info(f"Review analysis {job_id} done")
+    except JobCancelled:
+        await _finalize_cancelled_derived_task(
+            job_id, job_filter, task,
+            f"Review analysis {job_id} cancelled by user; leads preserved",
+        )
+        logger.info(f"Review analysis {job_id} cancelled by user")
+        return
     except Exception as e:
         logger.error(f"Review analysis {job_id} failed: {e}")
         error_id = None
@@ -3365,6 +3684,1170 @@ async def run_review_analysis(job_id: str, run_id: str = None):
 
 
 # ========================================================
+# REVIEW, OPERATIONS, AND OUTREACH HELPERS
+# ========================================================
+
+ACTIVE_JOB_STATUSES = {
+    "pending", "scraping", "extracting_emails", "enriching", "analyzing_reviews",
+}
+DERIVED_TASK_STATUSES = ("extracting_emails", "enriching", "analyzing_reviews")
+TERMINAL_JOB_STATUSES = {"completed", "error", "cancelled"}
+OWNER_REVIEW_DONE_STATUSES = {"approved", "overridden", "rejected"}
+OWNER_REVIEW_STATUSES = ("unreviewed", "approved", "overridden", "rejected", "needs_review")
+SUPPRESSION_PRIORITY = {"manual": 1, "unsubscribed": 2, "bounced": 3, "complained": 4}
+CSV_EXPORT_FIELDS = [
+    "name", "address", "phone", "website", "email",
+    "rating", "review_count", "lead_score", "pipeline_status", "score_reasons",
+    "pain_points", "service_opportunities", "sample_quotes",
+    "job_id", "job_category", "job_location", "place_id",
+    "owner_name", "owner_title", "owner_confidence", "owner_confidence_score",
+    "owner_source", "owner_evidence", "owner_evidence_url",
+    "owner_review_status", "owner_review_note",
+    "email_status", "email_tracking_status", "email_opted_out",
+    "reviews_source", "reviews_synced_at",
+]
+
+
+class JobCancelled(Exception):
+    """Raised cooperatively when a user requests cancellation of running work."""
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+async def record_audit_event(
+    action,
+    summary,
+    *,
+    job_id=None,
+    lead_id=None,
+    entity_type="lead",
+    entity_id=None,
+    actor="user",
+    details=None,
+):
+    """Persist a human-readable audit event without ever breaking the request."""
+    event = {
+        "id": str(uuid.uuid4()),
+        "action": str(action)[:100],
+        "summary": str(summary or "")[:500],
+        "created_at": _now_iso(),
+        "actor": str(actor or "user")[:80],
+        "entity_type": entity_type,
+        "entity_id": entity_id or lead_id or job_id,
+        "job_id": job_id,
+        "lead_id": lead_id,
+        "details": details or {},
+    }
+    try:
+        await db.audit_events.insert_one(dict(event))
+    except Exception:
+        logger.warning("Could not record audit event %s", action, exc_info=True)
+    return event
+
+
+def _default_owner_review():
+    return {
+        "status": "unreviewed",
+        "note": "",
+        "reviewer": "",
+        "reviewed_at": None,
+        "override": None,
+    }
+
+
+def _owner_review_status(lead):
+    review = lead.get("owner_review") or {}
+    status = review.get("status") or "unreviewed"
+    return status if status in OWNER_REVIEW_STATUSES else "unreviewed"
+
+
+def _owner_review_has_override(lead):
+    review = lead.get("owner_review") or {}
+    return _owner_review_status(lead) == "overridden" or bool(review.get("override"))
+
+
+def _owner_confidence_score(owner):
+    if not isinstance(owner, dict) or not owner:
+        return 0
+    raw_score = owner.get("confidence_score")
+    if raw_score is not None and raw_score != "":
+        try:
+            return max(0, min(100, int(round(float(raw_score)))))
+        except (TypeError, ValueError):
+            pass
+    label = str(owner.get("confidence") or "").strip().lower()
+    if label in ("high", "medium", "low"):
+        return {"high": 90, "medium": 70, "low": 45}[label]
+    if owner.get("status") in ("found", "partial") and owner.get("owner_name"):
+        return 60
+    return 0
+
+
+def _owner_evidence_snippets(owner):
+    snippets = []
+    seen = set()
+
+    def add(text, source="", url=""):
+        text = re.sub(r"\s+", " ", str(text or "")).strip()
+        if not text or text in seen:
+            return
+        seen.add(text)
+        snippets.append({
+            "text": text[:500],
+            "source": str(source or ""),
+            "url": str(url or ""),
+        })
+
+    if not isinstance(owner, dict):
+        return snippets
+    evidence = owner.get("evidence")
+    if isinstance(evidence, list):
+        for item in evidence:
+            if isinstance(item, dict):
+                add(item.get("text"), item.get("source") or owner.get("source") or "", item.get("url") or owner.get("evidence_url") or "")
+            else:
+                add(item, owner.get("source") or "", owner.get("evidence_url") or "")
+    else:
+        add(
+            evidence,
+            owner.get("source") or "owner_lookup",
+            owner.get("evidence_url") or "",
+        )
+    if owner.get("website_email"):
+        add(
+            f"Website email: {owner.get('website_email')}",
+            "website",
+            owner.get("evidence_url") or owner.get("website") or "",
+        )
+    return snippets[:5]
+
+
+def _decorate_lead(lead):
+    """Attach effective review, confidence, and evidence fields to a lead copy."""
+    if not isinstance(lead, dict):
+        return lead
+    decorated = dict(lead)
+    review = dict(decorated.get("owner_review") or {})
+    defaults = _default_owner_review()
+    defaults.update({key: value for key, value in review.items() if value is not None or key in ("override", "reviewed_at")})
+    if defaults.get("status") not in OWNER_REVIEW_STATUSES:
+        defaults["status"] = "unreviewed"
+    decorated["owner_review"] = defaults
+
+    owner = dict(decorated.get("owner_info") or {})
+    score = _owner_confidence_score(owner)
+    if owner:
+        if owner.get("confidence_score") in (None, ""):
+            owner["confidence_score"] = score
+        if not owner.get("confidence") and owner.get("owner_name"):
+            owner["confidence"] = _confidence_for_score(score)
+    decorated["owner_info"] = owner
+    decorated["confidence_score"] = score if owner else 0
+    decorated["evidence_snippets"] = _owner_evidence_snippets(owner)
+    return decorated
+
+
+def _strip_lead_internal_fields(lead):
+    """Remove secrets (unsubscribe tokens) before returning lead documents to clients."""
+    if not isinstance(lead, dict):
+        return lead
+    cleaned = dict(lead)
+    cleaned.pop("unsubscribe_token", None)
+    cleaned.pop("unsubscribe_token_created_at", None)
+    return cleaned
+
+
+def _owner_review_queue_reasons(lead, job_owner_status=None):
+    """Return the actionable review-queue reasons for a decorated lead."""
+    review_status = _owner_review_status(lead)
+    if review_status in OWNER_REVIEW_DONE_STATUSES:
+        return []
+    owner = lead.get("owner_info") or {}
+    owner_status = owner.get("status")
+    job_owner_status = job_owner_status or lead.get("owner_status")
+    attempted = (
+        bool(owner)
+        or job_owner_status in ("completed", "failed", "cancelled")
+        or bool(lead.get("owner_investigated_at"))
+    )
+    reasons = []
+    if review_status == "needs_review":
+        reasons.append("needs_review")
+    if owner_status == "error" or (not owner and job_owner_status == "failed"):
+        reasons.append("error")
+    elif owner_status == "partial":
+        reasons.append("partial")
+    elif owner_status == "not_found":
+        reasons.append("not_found")
+    elif owner_status == "found" and owner.get("owner_name"):
+        if _owner_confidence_score(owner) < 60:
+            reasons.append("low_confidence")
+    elif attempted and not reasons:
+        reasons.append("not_found")
+    if review_status == "unreviewed" and reasons:
+        reasons.append("unreviewed")
+    return reasons
+
+
+def _normalize_override_confidence(value):
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return 90, "high"
+    if raw in ("high", "medium", "low"):
+        return {"high": 90, "medium": 70, "low": 45}[raw], raw
+    try:
+        numeric = float(raw)
+    except (TypeError, ValueError):
+        return None, None
+    if numeric < 0 or numeric > 100:
+        return None, None
+    score = int(round(numeric))
+    return score, _confidence_for_score(score)
+
+
+def _effective_owner_name(lead):
+    owner = lead.get("owner_info") or {}
+    return str(owner.get("owner_name") or "").strip()
+
+
+def _normalize_email_value(value):
+    return str(value or "").strip().lower()
+
+
+def _mask_email(email):
+    value = str(email or "").strip()
+    if "@" not in value:
+        return "***"
+    local, domain = value.split("@", 1)
+    if not local:
+        return f"***@{domain}"
+    return f"{local[0]}***@{domain}"
+
+
+async def add_email_suppression(
+    email,
+    reason,
+    *,
+    lead_id=None,
+    job_id=None,
+    source="",
+    details=None,
+):
+    """Record an address-level suppression and keep the strongest known reason."""
+    email = str(email or "").strip()
+    email_lower = _normalize_email_value(email)
+    reason = reason if reason in SUPPRESSION_PRIORITY else "manual"
+    if not email_lower or "@" not in email_lower:
+        return {
+            "email_lower": email_lower,
+            "reason": reason,
+            "already_suppressed": False,
+            "created": False,
+            "previous_reason": None,
+        }
+    suppressions = getattr(db, "email_suppressions", None)
+    if suppressions is None:
+        return {
+            "email_lower": email_lower,
+            "reason": reason,
+            "already_suppressed": False,
+            "created": False,
+            "previous_reason": None,
+        }
+    now = _now_iso()
+    existing = await suppressions.find_one({"email_lower": email_lower}, {"_id": 0})
+    if existing:
+        previous_reason = existing.get("reason") or reason
+        update = {
+            "last_reason": reason,
+            "last_seen_at": now,
+            "updated_at": now,
+        }
+        if not existing.get("email"):
+            update["email"] = email
+        if SUPPRESSION_PRIORITY.get(reason, 0) > SUPPRESSION_PRIORITY.get(previous_reason, 0):
+            update["reason"] = reason
+            if source:
+                update["source"] = source
+            if lead_id:
+                update["lead_id"] = lead_id
+            if job_id:
+                update["job_id"] = job_id
+            if details is not None:
+                update["details"] = details
+        await suppressions.update_one({"email_lower": email_lower}, {"$set": update})
+        return {
+            "email_lower": email_lower,
+            "reason": update.get("reason", previous_reason),
+            "already_suppressed": True,
+            "created": False,
+            "previous_reason": previous_reason,
+        }
+
+    doc = {
+        "id": str(uuid.uuid4()),
+        "email": email,
+        "email_lower": email_lower,
+        "reason": reason,
+        "last_reason": reason,
+        "lead_id": lead_id,
+        "job_id": job_id,
+        "source": source,
+        "details": details or {},
+        "created_at": now,
+        "updated_at": now,
+        "last_seen_at": now,
+    }
+    try:
+        await suppressions.insert_one(doc)
+    except Exception:
+        # A concurrent writer may have inserted the same address first.
+        existing = await suppressions.find_one({"email_lower": email_lower}, {"_id": 0})
+        if not existing:
+            raise
+        previous_reason = existing.get("reason") or reason
+        update = {"last_reason": reason, "last_seen_at": now, "updated_at": now}
+        if SUPPRESSION_PRIORITY.get(reason, 0) > SUPPRESSION_PRIORITY.get(previous_reason, 0):
+            update.update({"reason": reason, "source": source or existing.get("source", ""), "details": details or existing.get("details", {})})
+        await suppressions.update_one({"email_lower": email_lower}, {"$set": update})
+        return {
+            "email_lower": email_lower,
+            "reason": update.get("reason", previous_reason),
+            "already_suppressed": True,
+            "created": False,
+            "previous_reason": previous_reason,
+        }
+    return {
+        "email_lower": email_lower,
+        "reason": reason,
+        "already_suppressed": False,
+        "created": True,
+        "previous_reason": None,
+    }
+
+
+async def check_outreach_suppression(lead, recipient):
+    """Return a human-readable block reason, or None when the send is allowed."""
+    recipient_lower = _normalize_email_value(recipient)
+    if not recipient_lower or "@" not in recipient_lower:
+        return "A valid recipient email address is required"
+    suppressions = getattr(db, "email_suppressions", None)
+    suppression = None
+    if suppressions is not None:
+        suppression = await suppressions.find_one(
+            {"email_lower": recipient_lower}, {"_id": 0}
+        )
+    if suppression:
+        reason = suppression.get("reason") or "suppressed"
+        return f"This recipient is suppressed ({reason}) and cannot be emailed."
+    if lead.get("email_opt_out"):
+        return "This lead has opted out of email outreach."
+    lead_email = _normalize_email_value(lead.get("email"))
+    tracking = lead.get("email_tracking") or {}
+    tracking_recipient = _normalize_email_value(tracking.get("recipient"))
+    if lead_email and recipient_lower == lead_email and lead.get("email_suppressed"):
+        return f"This lead's email is marked {lead.get('email_suppressed_reason') or 'suppressed'}."
+    if tracking_recipient and recipient_lower == tracking_recipient:
+        if tracking.get("status") in TERMINAL_TRACKING_STATUSES:
+            return f"Previous email to this recipient is marked {tracking.get('status')}."
+        if lead.get("email_suppressed"):
+            return f"This recipient is marked {lead.get('email_suppressed_reason') or 'suppressed'}."
+    return None
+
+
+async def update_lead_tracking_status(lead_id, status, timestamp_field, event_name):
+    """CAS-update an existing lead's tracking status without touching missing tracking."""
+    now = _now_iso()
+    for _ in range(6):
+        lead = await db.leads.find_one({"id": lead_id}, {"_id": 0, "email_tracking": 1})
+        if not lead:
+            return None
+        existing = lead.get("email_tracking")
+        if not isinstance(existing, dict):
+            return lead
+        if existing.get("status") == status and existing.get(timestamp_field):
+            return lead
+        tracking = dict(existing)
+        tracking["status"] = status
+        tracking[timestamp_field] = tracking.get(timestamp_field) or now
+        tracking["last_event"] = event_name
+        tracking["last_event_at"] = now
+        tracking["_rev"] = int(tracking.get("_rev") or 0) + 1
+        query = {"id": lead_id}
+        if "_rev" in existing:
+            query["email_tracking._rev"] = existing.get("_rev")
+        else:
+            query["email_tracking"] = existing
+        result = await db.leads.update_one(query, {"$set": {"email_tracking": tracking}})
+        if result.matched_count:
+            return lead
+    logger.warning("Could not update tracking status for lead %s", lead_id)
+    return None
+
+
+async def mark_lead_opt_out(lead_id, reason="unsubscribe", note=None):
+    """Flags a lead as opted out and stops its existing email tracking sequence."""
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead:
+        return None
+    now = _now_iso()
+    suppression_reason = {
+        "unsubscribe": "unsubscribed",
+        "manual": "manual",
+        "complaint": "complained",
+    }.get(reason, reason)
+    was_opted_out = bool(lead.get("email_opt_out"))
+    await update_lead_tracking_status(lead_id, "unsubscribed", "unsubscribed_at", "unsubscribe")
+
+    note_text = note if note is not None else {
+        "unsubscribe": f"Unsubscribed from email outreach on {now[:10]}",
+        "manual": f"Manually marked as email opt-out on {now[:10]}",
+        "complaint": f"Email complaint recorded on {now[:10]}",
+    }.get(reason, f"Email opt-out recorded on {now[:10]}")
+    set_fields = {
+        "email_opt_out": True,
+        "email_opt_out_at": lead.get("email_opt_out_at") or now,
+        "email_opt_out_reason": reason,
+        "email_suppressed": True,
+        "email_suppressed_at": lead.get("email_suppressed_at") or now,
+        "email_suppressed_reason": suppression_reason,
+        "updated_at": now,
+    }
+    existing_notes = lead.get("pipeline_notes") or ""
+    if note_text and note_text not in existing_notes:
+        set_fields["pipeline_notes"] = append_pipeline_note(existing_notes, note_text)
+        set_fields["pipeline_updated_at"] = now
+    await db.leads.update_one({"id": lead_id}, {"$set": set_fields})
+    return {"lead_id": lead_id, "was_opted_out": was_opted_out, "email": lead.get("email")}
+
+
+async def mark_lead_suppressed_flags(
+    lead_id,
+    suppression_reason,
+    *,
+    opt_out=False,
+    opt_out_reason="",
+    note=None,
+):
+    """Apply bounce/complaint markers to a lead without replacing existing tracking."""
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead:
+        return None
+    now = _now_iso()
+    set_fields = {
+        "email_suppressed": True,
+        "email_suppressed_at": lead.get("email_suppressed_at") or now,
+        "email_suppressed_reason": suppression_reason,
+        "updated_at": now,
+    }
+    if opt_out:
+        set_fields.update({
+            "email_opt_out": True,
+            "email_opt_out_at": lead.get("email_opt_out_at") or now,
+            "email_opt_out_reason": opt_out_reason or "suppression",
+        })
+    existing_notes = lead.get("pipeline_notes") or ""
+    if note and note not in existing_notes:
+        set_fields["pipeline_notes"] = append_pipeline_note(existing_notes, note)
+        set_fields["pipeline_updated_at"] = now
+    await db.leads.update_one({"id": lead_id}, {"$set": set_fields})
+    return {"lead_id": lead_id, "email": lead.get("email")}
+
+
+async def create_unsubscribe_token(lead, recipient):
+    """Return a valid token for this lead/recipient, creating one when needed."""
+    lower = _normalize_email_value(recipient)
+    existing_token = str(lead.get("unsubscribe_token") or "").strip()
+    tokens = getattr(db, "unsubscribe_tokens", None)
+    if existing_token and tokens is not None:
+        existing = await tokens.find_one({"token": existing_token}, {"_id": 0})
+        if (
+            existing
+            and existing.get("lead_id") == lead.get("id")
+            and existing.get("email_lower") == lower
+            and not existing.get("used_at")
+        ):
+            return existing_token
+    token = secrets.token_urlsafe(32)
+    now = _now_iso()
+    if tokens is None:
+        return token
+    await tokens.insert_one({
+        "token": token,
+        "email": recipient,
+        "email_lower": lower,
+        "lead_id": lead.get("id"),
+        "job_id": lead.get("job_id"),
+        "created_at": now,
+        "used_at": None,
+        "last_used_at": None,
+        "source": "outreach",
+    })
+    return token
+
+
+async def resolve_unsubscribe_token(token):
+    token = str(token or "").strip()
+    if not token or len(token) > 256:
+        return None
+    tokens = getattr(db, "unsubscribe_tokens", None)
+    doc = await tokens.find_one({"token": token}, {"_id": 0}) if tokens is not None else None
+    if doc:
+        return doc
+    # Fallback for legacy leads that stored a token before the collection existed.
+    lead = await db.leads.find_one(
+        {"unsubscribe_token": token},
+        {"_id": 0, "id": 1, "email": 1, "job_id": 1},
+    )
+    if not lead:
+        return None
+    return {
+        "token": token,
+        "email": lead.get("email") or "",
+        "email_lower": _normalize_email_value(lead.get("email")),
+        "lead_id": lead.get("id"),
+        "job_id": lead.get("job_id"),
+        "created_at": None,
+        "used_at": None,
+        "last_used_at": None,
+        "source": "lead",
+    }
+
+
+async def perform_unsubscribe(token_doc, source="link"):
+    """Record an unsubscribe idempotently; works even if the lead was deleted."""
+    if not token_doc:
+        return None
+    token = token_doc.get("token") or ""
+    lead_id = token_doc.get("lead_id")
+    email = str(token_doc.get("email") or "").strip()
+    lead_before = await db.leads.find_one({"id": lead_id}, {"_id": 0}) if lead_id else None
+    if not email and lead_before:
+        email = lead_before.get("email") or ""
+    email_lower = _normalize_email_value(email)
+    if not email_lower or "@" not in email_lower:
+        return None
+    now = _now_iso()
+    suppression = await add_email_suppression(
+        email,
+        "unsubscribed",
+        lead_id=lead_id if lead_before else None,
+        job_id=(token_doc.get("job_id") or (lead_before or {}).get("job_id")),
+        source=source,
+        details={"channel": "email", "source": source},
+    )
+    was_opted_out = bool(lead_before and lead_before.get("email_opt_out"))
+    if lead_before:
+        await mark_lead_opt_out(lead_before["id"], "unsubscribe")
+
+    tokens = getattr(db, "unsubscribe_tokens", None)
+    existing_token = (
+        await tokens.find_one({"token": token}, {"_id": 0}) if tokens is not None else None
+    )
+    if existing_token:
+        token_update = {"last_used_at": now}
+        if not existing_token.get("used_at"):
+            token_update["used_at"] = now
+            token_update["used_source"] = source
+        await tokens.update_one({"token": token}, {"$set": token_update})
+    elif token and tokens is not None:
+        await tokens.insert_one({
+            "token": token,
+            "email": email,
+            "email_lower": email_lower,
+            "lead_id": lead_id,
+            "job_id": token_doc.get("job_id"),
+            "created_at": now,
+            "used_at": now,
+            "last_used_at": now,
+            "used_source": source,
+            "source": token_doc.get("source") or "lead",
+        })
+
+    already = (not suppression.get("created")) and (not lead_before or was_opted_out)
+    if not already:
+        await record_audit_event(
+            "email.unsubscribed",
+            f"Unsubscribed {_mask_email(email)} from outreach emails",
+            job_id=token_doc.get("job_id") or (lead_before or {}).get("job_id"),
+            lead_id=lead_before.get("id") if lead_before else None,
+            entity_type="lead",
+            entity_id=lead_before.get("id") if lead_before else _mask_email(email),
+            details={
+                "email_masked": _mask_email(email),
+                "reason": "unsubscribed",
+                "source": source,
+                "previous_suppression_reason": suppression.get("previous_reason"),
+            },
+        )
+    return {
+        "status": "unsubscribed",
+        "unsubscribed": True,
+        "already_unsubscribed": bool(already),
+        "email": email,
+        "masked_email": _mask_email(email),
+        "lead_id": lead_before.get("id") if lead_before else None,
+        "suppression_reason": suppression.get("reason") or "unsubscribed",
+        "_token": token,
+        "_job_id": token_doc.get("job_id") or (lead_before or {}).get("job_id"),
+    }
+
+
+def _review_provider_mode():
+    if REVIEW_PROVIDER_URL:
+        return "custom"
+    if GOOGLE_PLACES_KEY:
+        return "google_places"
+    return "none"
+
+
+def _review_provider_name():
+    mode = _review_provider_mode()
+    if mode == "custom":
+        return REVIEW_PROVIDER_NAME or "Custom review provider"
+    if mode == "google_places":
+        return REVIEW_PROVIDER_NAME or "Google Places"
+    return REVIEW_PROVIDER_NAME or ""
+
+
+def _extract_place_id(lead):
+    candidates = [lead.get("place_id")]
+    place_url = str(lead.get("place_url") or "")
+    for pattern in (
+        r"[?&]query_place_id=([^&#]+)",
+        r"[?&]place_id=([^&#]+)",
+        r"place_id:([^/?#&]+)",
+    ):
+        match = re.search(pattern, place_url)
+        if match:
+            candidates.append(unquote(match.group(1)))
+    for value in candidates:
+        value = str(value or "").strip()
+        if value.startswith("places/"):
+            value = value[len("places/"):]
+        if value:
+            return value[:300]
+    return ""
+
+
+class ReviewProviderError(Exception):
+    def __init__(self, message, status_code=502):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _first_value(mappings, keys):
+    for mapping in mappings:
+        if not isinstance(mapping, dict):
+            continue
+        for key in keys:
+            value = mapping.get(key)
+            if value is not None and value != "":
+                return value
+    return None
+
+
+def _coerce_rating(value):
+    if isinstance(value, dict):
+        value = _first_value([value], ("rating", "value", "stars"))
+    try:
+        rating = float(value)
+    except (TypeError, ValueError):
+        return None
+    if rating < 1 or rating > 5:
+        return None
+    return round(rating, 2)
+
+
+def _coerce_count(value):
+    try:
+        count = int(float(value))
+    except (TypeError, ValueError):
+        return None
+    return max(0, count)
+
+
+def _provider_text(value):
+    if isinstance(value, dict):
+        for key in ("text", "value", "content", "snippet"):
+            if value.get(key):
+                return str(value[key])
+        return ""
+    return str(value or "")
+
+
+def _normalize_provider_payload(payload, provider_name, lead=None):
+    """Normalize custom-provider and Google Places payloads into a stable shape."""
+    if isinstance(payload, list):
+        root = {"reviews": payload}
+    elif isinstance(payload, dict):
+        root = payload
+    else:
+        raise ReviewProviderError(f"{provider_name} returned an invalid response", 502)
+
+    data = root.get("data")
+    result = root.get("result")
+    nested = [data] if isinstance(data, dict) else []
+    if isinstance(result, dict):
+        nested.append(result)
+
+    raw_reviews = root.get("reviews")
+    if raw_reviews is None:
+        for mapping in nested:
+            if mapping.get("reviews") is not None:
+                raw_reviews = mapping.get("reviews")
+                break
+    if raw_reviews is None and isinstance(data, list):
+        raw_reviews = data
+    if raw_reviews is None:
+        raw_reviews = []
+    if not isinstance(raw_reviews, list):
+        raise ReviewProviderError(f"{provider_name} returned an invalid reviews payload", 502)
+
+    mappings = [root] + nested
+    reviews = []
+    for item in raw_reviews[:50]:
+        if not isinstance(item, dict):
+            continue
+        text = ""
+        for key in ("text", "snippet", "comment", "content", "review", "review_text"):
+            if item.get(key) is not None:
+                text = _provider_text(item.get(key)).strip()
+                if text:
+                    break
+        rating = _coerce_rating(item.get("rating", item.get("stars")))
+        if rating is None:
+            rating = _coerce_rating(item.get("score"))
+        # Skip entries that cannot be tied to a valid 1-5 star rating or have no text.
+        if rating is None or not text:
+            continue
+        author_raw = _first_value(
+            [item],
+            (
+                "author", "author_name", "authorName", "authorAttribution",
+                "reviewer", "reviewer_name", "user",
+            ),
+        )
+        if isinstance(author_raw, dict):
+            author_raw = _first_value(
+                [author_raw], ("displayName", "name", "display_name", "author_name")
+            )
+        published = _first_value(
+            [item],
+            ("published_at", "publishTime", "publishedAt", "time", "date", "created_at"),
+        )
+        if isinstance(published, dict):
+            published = _first_value([published], ("text", "value", "date"))
+        reviews.append({
+            "rating": rating,
+            "text": text[:5000],
+            "author": str(author_raw or "")[:200],
+            "published_at": str(published or "")[:80],
+            "source": provider_name,
+        })
+
+    rating = _coerce_rating(_first_value(mappings, ("rating", "average_rating", "averageRating", "google_rating")))
+    review_count = _coerce_count(_first_value(mappings, ("review_count", "userRatingCount", "user_rating_count", "total_reviews", "totalRatings", "rating_count")))
+    source_url = _first_value(mappings, ("source_url", "url", "googleMapsUri", "provider_url"))
+    if not isinstance(source_url, str) or not re.match(r"^https?://", source_url, re.I):
+        source_url = (lead or {}).get("place_url") or ""
+    return {
+        "reviews": reviews,
+        "rating": rating,
+        "review_count": review_count,
+        "provider": provider_name,
+        "source_url": source_url,
+    }
+
+
+async def fetch_lead_reviews_from_provider(lead):
+    """Fetch reviews for one lead from the configured custom or Google provider."""
+    mode = _review_provider_mode()
+    provider_name = _review_provider_name()
+    if mode == "none":
+        raise ReviewProviderError("Review provider is not configured", 503)
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+            if mode == "custom":
+                headers = {"Content-Type": "application/json", "Accept": "application/json"}
+                if REVIEW_PROVIDER_API_KEY:
+                    headers["Authorization"] = f"Bearer {REVIEW_PROVIDER_API_KEY}"
+                body = {
+                    "name": lead.get("name") or "",
+                    "address": lead.get("address") or "",
+                    "phone": lead.get("phone") or "",
+                    "website": lead.get("website") or "",
+                    "place_id": _extract_place_id(lead),
+                    "place_url": lead.get("place_url") or "",
+                }
+                response = await client.post(REVIEW_PROVIDER_URL, json=body, headers=headers)
+            else:
+                place_id = _extract_place_id(lead)
+                if not place_id:
+                    raise ReviewProviderError(
+                        "This lead has no Google place ID or Maps URL; set REVIEW_PROVIDER_URL for a custom provider",
+                        400,
+                    )
+                headers = {
+                    "X-Goog-Api-Key": GOOGLE_PLACES_KEY,
+                    "X-Goog-FieldMask": "id,displayName,rating,userRatingCount,reviews,googleMapsUri",
+                }
+                response = await client.get(
+                    f"https://places.googleapis.com/v1/places/{quote(place_id, safe='')}",
+                    headers=headers,
+                )
+    except ReviewProviderError:
+        raise
+    except httpx.TimeoutException as exc:
+        logger.warning("Review provider %s timed out", provider_name)
+        raise ReviewProviderError(f"{provider_name} timed out", 504) from exc
+    except Exception as exc:
+        logger.warning("Review provider %s request failed: %s", provider_name, type(exc).__name__)
+        raise ReviewProviderError(f"Could not reach {provider_name}", 502) from exc
+
+    if response.status_code >= 400:
+        logger.warning("Review provider %s returned HTTP %s", provider_name, response.status_code)
+        raise ReviewProviderError(
+            f"{provider_name} returned HTTP {response.status_code}",
+            502,
+        )
+    try:
+        payload = response.json()
+    except Exception as exc:
+        raise ReviewProviderError(f"{provider_name} returned invalid JSON", 502) from exc
+    return _normalize_provider_payload(payload, provider_name, lead=lead)
+
+
+def _apply_merged_fields(primary, duplicate):
+    """Fill gaps on a primary lead from a duplicate; returns the fields changed."""
+    changed = []
+
+    def is_missing(value):
+        return value is None or value == "" or value == [] or value == {}
+
+    scalar_fields = [
+        "name", "address", "phone", "website", "source_url", "place_url", "place_id",
+        "email", "email_status", "category", "location",
+    ]
+    for field in scalar_fields:
+        if is_missing(primary.get(field)) and not is_missing(duplicate.get(field)):
+            primary[field] = duplicate.get(field)
+            changed.append(field)
+
+    for field in ("rating", "review_count"):
+        if is_missing(primary.get(field)) and not is_missing(duplicate.get(field)):
+            primary[field] = duplicate.get(field)
+            changed.append(field)
+
+    review_fields = [
+        "review_analysis", "reviews", "reviews_source", "reviews_synced_at",
+        "reviews_synced_count", "reviews_provider",
+    ]
+    if is_missing(primary.get("review_analysis")) and not is_missing(duplicate.get("review_analysis")):
+        for field in review_fields:
+            if duplicate.get(field) is not None and primary.get(field) is None:
+                primary[field] = duplicate.get(field)
+        changed.append("review_analysis")
+
+    if not _effective_owner_name(primary) and _effective_owner_name(duplicate):
+        for field in ("owner_info", "owner_review", "auto_owner_info"):
+            primary[field] = duplicate.get(field)
+        changed.append("owner_info")
+
+    tracking_rank = dict(TRACKING_RANK)
+    tracking_rank.update({"bounced": 10, "complained": 10, "unsubscribed": 10})
+    primary_tracking = primary.get("email_tracking") or {}
+    duplicate_tracking = duplicate.get("email_tracking") or {}
+    if duplicate_tracking and (
+        not primary_tracking
+        or tracking_rank.get(duplicate_tracking.get("status"), -1)
+        > tracking_rank.get(primary_tracking.get("status"), -1)
+    ):
+        primary["email_tracking"] = duplicate_tracking
+        primary["outreach_email_id"] = duplicate.get("outreach_email_id") or primary.get("outreach_email_id")
+        changed.append("email_tracking")
+    elif not primary.get("outreach_email_id") and duplicate.get("outreach_email_id"):
+        primary["outreach_email_id"] = duplicate.get("outreach_email_id")
+        changed.append("outreach_email_id")
+
+    primary_history = list(primary.get("outreach_history") or [])
+    duplicate_history = list(duplicate.get("outreach_history") or [])
+    if duplicate_history:
+        merged_history = {}
+        for entry in primary_history + duplicate_history:
+            if not isinstance(entry, dict):
+                continue
+            key = entry.get("email_id") or entry.get("content_hash") or json.dumps(entry, sort_keys=True, default=str)
+            merged_history[key] = entry
+        combined = sorted(
+            merged_history.values(),
+            key=lambda e: str(e.get("sent_at") or ""),
+        )[-100:]
+        if combined != primary_history:
+            primary["outreach_history"] = combined
+            changed.append("outreach_history")
+
+    primary_status = primary.get("pipeline_status") or "new"
+    duplicate_status = duplicate.get("pipeline_status") or "new"
+    if primary_status == "new" and duplicate_status != "new":
+        primary["pipeline_status"] = duplicate_status
+        primary["pipeline_updated_at"] = duplicate.get("pipeline_updated_at")
+        primary["pipeline_notes"] = duplicate.get("pipeline_notes")
+        changed.append("pipeline_status")
+    elif duplicate.get("pipeline_notes"):
+        existing_notes = primary.get("pipeline_notes") or ""
+        dup_notes = duplicate.get("pipeline_notes") or ""
+        if dup_notes not in existing_notes:
+            primary["pipeline_notes"] = append_pipeline_note(existing_notes, dup_notes)
+            changed.append("pipeline_notes")
+
+    for field in (
+        "email_opt_out", "email_opt_out_at", "email_opt_out_reason",
+        "email_suppressed", "email_suppressed_at", "email_suppressed_reason",
+        "unsubscribe_token", "unsubscribe_token_created_at",
+    ):
+        if is_missing(primary.get(field)) and not is_missing(duplicate.get(field)):
+            primary[field] = duplicate.get(field)
+            changed.append(field)
+
+    primary_merged = list(primary.get("merged_from") or [])
+    for duplicate_id in ([duplicate.get("id")] + list(duplicate.get("merged_from") or [])):
+        if duplicate_id and duplicate_id not in primary_merged:
+            primary_merged.append(duplicate_id)
+    if primary_merged != list(primary.get("merged_from") or []):
+        primary["merged_from"] = primary_merged
+        changed.append("merged_from")
+    return changed
+
+
+def _duplicate_recommended_primary(leads):
+    def rank(lead):
+        score = 0
+        if lead.get("name"):
+            score += 2
+        if lead.get("address"):
+            score += 2
+        if lead.get("phone"):
+            score += 2
+        if lead.get("website"):
+            score += 2
+        if lead.get("email"):
+            score += 3
+        if lead.get("owner_info") and lead["owner_info"].get("owner_name"):
+            score += 2
+        if _owner_review_status(lead) in ("approved", "overridden"):
+            score += 2
+        if (lead.get("pipeline_status") or "new") != "new":
+            score += 2
+        if lead.get("email_tracking") or lead.get("outreach_history"):
+            score += 3
+        return (-score, str(lead.get("created_at") or "9999-12-31"), str(lead.get("id") or ""))
+
+    return sorted(leads, key=rank)[0]
+
+
+def _lead_matches_export_filters(lead, request):
+    pipeline_status = lead.get("pipeline_status") or "new"
+    if request.status_filter != "all" and pipeline_status != request.status_filter:
+        return False
+    if request.email_filter == "found" and not str(lead.get("email") or "").strip():
+        return False
+    if request.email_filter == "missing" and str(lead.get("email") or "").strip():
+        return False
+    if request.site_filter == "has" and not str(lead.get("website") or "").strip():
+        return False
+    if request.site_filter == "none" and str(lead.get("website") or "").strip():
+        return False
+    score = lead.get("lead_score")
+    try:
+        score = int(round(float(score)))
+    except (TypeError, ValueError):
+        score = 0
+    if request.score_filter == "hot" and score < 70:
+        return False
+    if request.score_filter == "warm" and not (40 <= score < 70):
+        return False
+    if request.score_filter == "cold" and score >= 40:
+        return False
+    search = (request.search or "").strip().lower()
+    if search:
+        haystack = " ".join(
+            str(lead.get(field) or "")
+            for field in ("name", "address", "phone", "email", "website")
+        ).lower()
+        if search not in haystack:
+            return False
+    return True
+
+
+def _sort_export_leads(leads, sort_field, sort_dir):
+    numeric_fields = {"lead_score", "rating", "review_count"}
+
+    def is_null(lead):
+        value = lead.get(sort_field)
+        return value is None or value == ""
+
+    def key(lead):
+        value = lead.get(sort_field)
+        if sort_field == "name":
+            return str(value or "").casefold()
+        if sort_field in numeric_fields:
+            try:
+                return float(value or 0)
+            except (TypeError, ValueError):
+                return 0.0
+        return str(value or "")
+
+    non_null = [lead for lead in leads if not is_null(lead)]
+    nulls = [lead for lead in leads if is_null(lead)]
+    non_null.sort(key=key, reverse=(sort_dir == "desc"))
+    nulls.sort(key=lambda lead: str(lead.get("id") or ""))
+    return non_null + nulls
+
+
+def _build_export_csv(leads, job_lookup=None):
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=CSV_EXPORT_FIELDS)
+    writer.writeheader()
+    for raw_lead in leads:
+        lead = _decorate_lead(raw_lead)
+        review = lead.get("review_analysis") or {}
+        opportunities = review.get("service_opportunities", []) or []
+        owner = lead.get("owner_info") or {}
+        review_state = lead.get("owner_review") or {}
+        tracking = lead.get("email_tracking") or {}
+        job = (job_lookup or {}).get(lead.get("job_id")) or {}
+        writer.writerow({
+            "name": _csv_safe(lead.get("name", "")),
+            "address": _csv_safe(lead.get("address", "")),
+            "phone": _csv_safe(lead.get("phone", "")),
+            "website": _csv_safe(lead.get("website", "")),
+            "email": _csv_safe(lead.get("email", "")),
+            "rating": _csv_safe(lead.get("rating", "")),
+            "review_count": _csv_safe(lead.get("review_count", "")),
+            "lead_score": _csv_safe(lead.get("lead_score", "")),
+            "pipeline_status": _csv_safe(lead.get("pipeline_status", "new")),
+            "score_reasons": _csv_safe("; ".join(lead.get("score_reasons", []))),
+            "pain_points": _csv_safe("; ".join(review.get("pain_points", []))),
+            "service_opportunities": _csv_safe("; ".join([o.get("service", "") for o in opportunities])),
+            "sample_quotes": _csv_safe(" | ".join([q for o in opportunities for q in o.get("quotes", [])])),
+            "job_id": _csv_safe(lead.get("job_id", "")),
+            "job_category": _csv_safe(job.get("category") or lead.get("category") or ""),
+            "job_location": _csv_safe(job.get("location") or lead.get("location") or ""),
+            "place_id": _csv_safe(_extract_place_id(lead)),
+            "owner_name": _csv_safe(owner.get("owner_name", "")),
+            "owner_title": _csv_safe(owner.get("owner_title", "")),
+            "owner_confidence": _csv_safe(owner.get("confidence", "")),
+            "owner_confidence_score": _csv_safe(lead.get("confidence_score", "")),
+            "owner_source": _csv_safe(owner.get("source", "")),
+            "owner_evidence": _csv_safe(owner.get("evidence", "")),
+            "owner_evidence_url": _csv_safe(owner.get("evidence_url", "")),
+            "owner_review_status": _csv_safe(review_state.get("status", "unreviewed")),
+            "owner_review_note": _csv_safe(review_state.get("note", "")),
+            "email_status": _csv_safe(lead.get("email_status", "")),
+            "email_tracking_status": _csv_safe(tracking.get("status", "")),
+            "email_opted_out": _csv_safe("yes" if lead.get("email_opt_out") else "no"),
+            "reviews_source": _csv_safe(lead.get("reviews_source", "")),
+            "reviews_synced_at": _csv_safe(lead.get("reviews_synced_at", "")),
+        })
+    return output.getvalue()
+
+
+def _sanitize_filename_part(value, fallback="leads"):
+    raw = re.sub(r"[\r\n]+", " ", str(value or "")).strip()
+    ascii_name = raw.encode("ascii", "ignore").decode("ascii")
+    ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", ascii_name).strip("._-")[:100]
+    return raw or fallback, ascii_name or fallback
+
+
+def _content_disposition(raw_name, ascii_name, extension=".csv"):
+    encoded_name = quote(raw_name, safe="") + extension
+    return f"attachment; filename=\"{ascii_name}{extension}\"; filename*=UTF-8''{encoded_name}"
+
+
+async def _job_cancel_requested(job_id):
+    job = await db.scrape_jobs.find_one(
+        {"id": job_id}, {"_id": 0, "cancel_requested": 1, "owner_cancel_requested": 1}
+    )
+    if not job:
+        return False
+    return bool(job.get("cancel_requested"))
+
+
+async def _raise_if_job_cancelled(job_id):
+    if await _job_cancel_requested(job_id):
+        raise JobCancelled(f"Job {job_id} was cancelled by the user")
+
+
+async def _owner_cancel_requested(job_id):
+    job = await db.scrape_jobs.find_one(
+        {"id": job_id}, {"_id": 0, "owner_cancel_requested": 1}
+    )
+    return bool(job and job.get("owner_cancel_requested"))
+
+
+async def _finalize_cancelled_scrape_job(job_id, message):
+    """Mark a scrape job as cancelled after its runner observed the request."""
+    now = _now_iso()
+    await db.scrape_jobs.update_one(
+        {"id": job_id},
+        {"$set": {
+            "status": "cancelled",
+            "cancelled_at": now,
+            "cancel_requested": False,
+            "cancel_requested_at": None,
+            "error_message": "Cancelled by user",
+            "failed_stage": None,
+            "error_log_id": None,
+            "progress": 0,
+        }},
+    )
+    await record_audit_event(
+        "job.cancelled",
+        message,
+        job_id=job_id,
+        entity_type="job",
+        entity_id=job_id,
+        details={"status": "cancelled"},
+    )
+
+
+async def _finalize_cancelled_derived_task(job_id, job_filter, task, message):
+    """Stop a derived task while preserving the completed job's lead data."""
+    now = _now_iso()
+    await db.scrape_jobs.update_one(
+        job_filter,
+        {"$set": {
+            "status": "completed",
+            "progress": 100,
+            "active_task": None,
+            "active_run_id": None,
+            "active_started_at": None,
+            "active_completed_at": now,
+            "cancel_requested": False,
+            "cancel_requested_at": None,
+            "last_task_cancelled": True,
+            "task_cancelled_at": now,
+            "warning_message": "Task cancelled by user; leads preserved",
+            "error_message": None,
+            "failed_stage": None,
+            "error_log_id": None,
+        }},
+    )
+    await record_audit_event(
+        "task.cancelled",
+        message,
+        job_id=job_id,
+        entity_type="job",
+        entity_id=job_id,
+        details={"task": task},
+    )
+
+
+# ========================================================
 # API ROUTES
 # ========================================================
 
@@ -3375,10 +4858,17 @@ async def root():
 
 @api_router.get("/config")
 async def get_config():
+    review_mode = _review_provider_mode()
     return {
         "scraper_ready": True,
         "google_places_configured": bool(GOOGLE_PLACES_KEY),
         "resend_configured": bool(RESEND_API_KEY),
+        "resend_webhook_configured": bool(RESEND_WEBHOOK_SECRET),
+        "review_provider_configured": review_mode != "none",
+        "review_provider_name": _review_provider_name() if review_mode != "none" else "",
+        "review_provider_mode": review_mode,
+        "public_base_url_configured": bool(PUBLIC_BASE_URL),
+        "reply_to_configured": bool(OUTREACH_REPLY_TO),
     }
 
 
@@ -3460,9 +4950,25 @@ async def start_scrape(req: ScrapeRequest, background_tasks: BackgroundTasks):
         "emails_found": 0,
         "progress": 0,
         "error_message": None,
+        "cancel_requested": False,
+        "cancel_requested_at": None,
+        "owner_cancel_requested": False,
+        "owner_cancel_requested_at": None,
     }
     await db.scrape_jobs.insert_one(job)
     job.pop("_id", None)
+    await record_audit_event(
+        "job.created",
+        f"Scrape job created for {req.category} in {req.location}",
+        job_id=job_id,
+        entity_type="job",
+        entity_id=job_id,
+        details={
+            "category": req.category,
+            "location": req.location,
+            "source": "places_api" if GOOGLE_PLACES_KEY else "scraper",
+        },
+    )
 
     # Use Google Places API if key is available, otherwise Playwright
     if GOOGLE_PLACES_KEY:
@@ -3484,7 +4990,9 @@ async def get_job(job_id: str):
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     leads = await db.leads.find({"job_id": job_id}, {"_id": 0}).to_list(None)
-    job["leads"] = leads
+    job["leads"] = [
+        _decorate_lead(_strip_lead_internal_fields(lead)) for lead in leads
+    ]
     return job
 
 
@@ -3534,6 +5042,19 @@ async def delete_job(job_id: str):
             location=job.get("location"),
         )
         raise HTTPException(status_code=500, detail="Could not fully delete the job. Please retry.")
+    await record_audit_event(
+        "job.deleted",
+        f"Deleted job {job_id} and {len(lead_ids)} lead(s)",
+        job_id=job_id,
+        entity_type="job",
+        entity_id=job_id,
+        details={
+            "job_id": job_id,
+            "category": job.get("category"),
+            "location": job.get("location"),
+            "leads_deleted": len(lead_ids),
+        },
+    )
     return {"status": "deleted"}
 
 
@@ -3559,6 +5080,14 @@ async def _start_derived_task(job_id, task, runner, background_tasks):
             detail="Another task is already running for this job",
         )
     background_tasks.add_task(runner, job_id, run_id)
+    await record_audit_event(
+        "task.started",
+        f"Started {task} task for job {job_id}",
+        job_id=job_id,
+        entity_type="job",
+        entity_id=job_id,
+        details={"task": task, "run_id": run_id},
+    )
     return {"status": "started", "run_id": run_id}
 
 
@@ -3651,9 +5180,25 @@ async def start_batch_scrape(req: BatchScrapeRequest, background_tasks: Backgrou
         "error_message": None,
         "current_location": None,
         "batch": True,
+        "cancel_requested": False,
+        "cancel_requested_at": None,
+        "owner_cancel_requested": False,
+        "owner_cancel_requested_at": None,
     }
     await db.scrape_jobs.insert_one(job)
     job.pop("_id", None)
+    await record_audit_event(
+        "job.created",
+        f"Batch scrape job created for {req.category} in {len(req.locations)} location(s)",
+        job_id=job_id,
+        entity_type="job",
+        entity_id=job_id,
+        details={
+            "category": req.category,
+            "locations": list(req.locations),
+            "source": "batch",
+        },
+    )
 
     background_tasks.add_task(run_batch_scrape, job_id, req.category, req.locations)
     return job
@@ -3665,6 +5210,12 @@ async def update_lead_status(lead_id: str, body: LeadStatusUpdate):
     valid = ["new", "contacted", "interested", "closed_won", "closed_lost"]
     if body.status not in valid:
         raise HTTPException(status_code=400, detail=f"Status must be one of: {', '.join(valid)}")
+    lead = await db.leads.find_one(
+        {"id": lead_id}, {"_id": 0, "id": 1, "job_id": 1, "pipeline_status": 1}
+    )
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    previous_status = lead.get("pipeline_status") or "new"
     result = await db.leads.update_one(
         {"id": lead_id},
         {"$set": {
@@ -3674,18 +5225,54 @@ async def update_lead_status(lead_id: str, body: LeadStatusUpdate):
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Lead not found")
+    if previous_status != body.status:
+        await record_audit_event(
+            "lead.status.changed",
+            f"Pipeline status changed from {previous_status} to {body.status}",
+            job_id=lead.get("job_id"),
+            lead_id=lead_id,
+            entity_type="lead",
+            entity_id=lead_id,
+            details={
+                "field": "pipeline_status",
+                "before": previous_status,
+                "after": body.status,
+            },
+        )
     return {"status": "updated", "pipeline_status": body.status}
 
 
 @api_router.patch("/leads/{lead_id}/notes")
 async def update_lead_notes(lead_id: str, body: LeadNotesUpdate):
     """Update a lead's pipeline notes (manual tracking for calls, meetings, etc.)."""
+    lead = await db.leads.find_one(
+        {"id": lead_id}, {"_id": 0, "id": 1, "job_id": 1, "pipeline_notes": 1}
+    )
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    previous_notes = lead.get("pipeline_notes") or ""
     result = await db.leads.update_one(
         {"id": lead_id},
         {"$set": {"pipeline_notes": body.notes, "pipeline_updated_at": datetime.now(timezone.utc).isoformat()}}
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Lead not found")
+    if previous_notes != body.notes:
+        await record_audit_event(
+            "lead.notes.updated",
+            "Pipeline notes updated",
+            job_id=lead.get("job_id"),
+            lead_id=lead_id,
+            entity_type="lead",
+            entity_id=lead_id,
+            details={
+                "field": "pipeline_notes",
+                "before_length": len(previous_notes),
+                "after_length": len(body.notes or ""),
+                "before_preview": previous_notes[:160],
+                "after_preview": (body.notes or "")[:160],
+            },
+        )
     return {"status": "updated"}
 
 
@@ -3704,8 +5291,61 @@ async def generate_email_for_lead(lead_id: str):
     }
 
 
+def _outreach_base_url(request=None):
+    """Resolve the public origin that serves /api/unsubscribe pages."""
+    base = str(PUBLIC_BASE_URL or "").strip().rstrip("/")
+    if not base and request is not None:
+        try:
+            base = str(request.base_url).rstrip("/")
+        except Exception:
+            base = ""
+    if not base:
+        base = "http://localhost:3000"
+    if base.endswith("/api"):
+        base = base[:-4]
+    return base
+
+
+def _outreach_unsubscribe_url(base_url, token):
+    return f"{base_url}/api/unsubscribe/{quote(token, safe='')}"
+
+
+def _append_unsubscribe_footer(body_html, unsub_url):
+    """Append a visible unsubscribe link to outbound HTML."""
+    safe_url = html.escape(unsub_url, quote=True)
+    footer = (
+        '<div data-leadhunter-unsubscribe="1" style="margin-top:24px;padding-top:12px;'
+        'border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;line-height:1.5;">'
+        'You are receiving this email because your business may benefit from our services. '
+        f'<a href="{safe_url}" style="color:#6b7280;text-decoration:underline;">Unsubscribe</a>'
+        ' to stop receiving emails from us.</div>'
+    )
+    body = body_html or ""
+    match = re.search(r"</body\s*>", body, flags=re.IGNORECASE)
+    if match:
+        return body[:match.start()] + footer + body[match.start():]
+    return body + footer
+
+
+def _plain_text_from_html(body_html, unsub_url):
+    """Build a readable text/plain alternative including the unsubscribe link."""
+    text = body_html or ""
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|h[1-6]|li|tr|section|article|table|ul|ol)\s*>", "\n\n", text)
+    text = re.sub(r"(?i)<li[^>]*>", "- ", text)
+    text = re.sub(r"(?s)<[^>]+>", "", text)
+    text = html.unescape(text).replace("\xa0", " ")
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    text = "\n".join(lines)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return f"{text}\n\nUnsubscribe: {unsub_url}\n"
+
+
 @api_router.post("/leads/{lead_id}/send-email")
-async def send_outreach_email(lead_id: str, req: OutreachEmailRequest):
+async def send_outreach_email(
+    lead_id: str, req: OutreachEmailRequest, request: Request = None
+):
     """Send an outreach email via Resend without clobbering manual CRM state."""
     if req.lead_id != lead_id:
         raise HTTPException(status_code=400, detail="lead_id in body must match the URL")
@@ -3715,6 +5355,10 @@ async def send_outreach_email(lead_id: str, req: OutreachEmailRequest):
     lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")
+
+    block_reason = await check_outreach_suppression(lead, req.recipient_email)
+    if block_reason:
+        raise HTTPException(status_code=409, detail=block_reason)
 
     content_hash = hashlib.sha256(
         f"{req.recipient_email}\n{req.subject}\n{req.body_html}".encode('utf-8')
@@ -3726,12 +5370,25 @@ async def send_outreach_email(lead_id: str, req: OutreachEmailRequest):
             detail="This exact email was already sent to this lead. Edit the message before resending.",
         )
 
+    unsub_token = await create_unsubscribe_token(lead, req.recipient_email)
+    base_url = _outreach_base_url(request)
+    unsub_url = _outreach_unsubscribe_url(base_url, unsub_token)
+    html_body = _append_unsubscribe_footer(req.body_html, unsub_url)
+    text_body = _plain_text_from_html(req.body_html, unsub_url)
+
     params = {
         "from": SENDER_EMAIL,
         "to": [req.recipient_email],
         "subject": req.subject,
-        "html": req.body_html,
+        "html": html_body,
+        "text": text_body,
+        "headers": {
+            "List-Unsubscribe": f"<{unsub_url}>",
+            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        },
     }
+    if OUTREACH_REPLY_TO:
+        params["reply_to"] = OUTREACH_REPLY_TO
     try:
         email_result = await asyncio.to_thread(resend.Emails.send, params)
     except HTTPException:
@@ -3776,6 +5433,8 @@ async def send_outreach_email(lead_id: str, req: OutreachEmailRequest):
 
     set_fields = {
         "outreach_email_id": email_id,
+        "unsubscribe_token": unsub_token,
+        "unsubscribe_token_created_at": lead.get("unsubscribe_token_created_at") or now_iso,
         "email_tracking": {
             "status": "sent",
             "sent_at": now_iso,
@@ -3783,6 +5442,11 @@ async def send_outreach_email(lead_id: str, req: OutreachEmailRequest):
             "opened_at": None,
             "clicked_at": None,
             "bounced": False,
+            "bounced_at": None,
+            "complained": False,
+            "complained_at": None,
+            "unsubscribed": False,
+            "unsubscribed_at": None,
             "open_count": 0,
             "click_count": 0,
             "recipient": req.recipient_email,
@@ -3812,9 +5476,24 @@ async def send_outreach_email(lead_id: str, req: OutreachEmailRequest):
     await db.email_tracking.insert_one({
         "email_id": email_id,
         "lead_id": lead_id,
+        "job_id": lead.get("job_id"),
         "recipient": req.recipient_email,
         "sent_at": now_iso,
     })
+
+    await record_audit_event(
+        "email.sent",
+        f"Outreach email sent to {_mask_email(req.recipient_email)}",
+        job_id=lead.get("job_id"),
+        lead_id=lead_id,
+        entity_type="lead",
+        entity_id=lead_id,
+        details={
+            "email_id": email_id,
+            "recipient_masked": _mask_email(req.recipient_email),
+            "subject": req.subject[:300],
+        },
+    )
 
     return {
         "status": "sent",
@@ -3834,7 +5513,7 @@ TRACKING_RANK = {
     "opened": 2,
     "clicked": 3,
 }
-TERMINAL_TRACKING_STATUSES = {"bounced", "complained"}
+TERMINAL_TRACKING_STATUSES = {"bounced", "complained", "unsubscribed"}
 
 
 def append_pipeline_note(existing, note):
@@ -3846,7 +5525,7 @@ def append_pipeline_note(existing, note):
     return f"{existing}{separator}{note}"
 
 
-def apply_tracking_event(existing, event_type, now):
+def apply_tracking_event(existing, event_type, now, metadata=None):
     """Compute the next tracking state, ignoring regressions and late events."""
     tracking = dict(existing or {})
     status = tracking.get("status") or "sent"
@@ -3857,6 +5536,11 @@ def apply_tracking_event(existing, event_type, now):
     tracking.setdefault("opened_at", None)
     tracking.setdefault("clicked_at", None)
     tracking.setdefault("bounced", False)
+    tracking.setdefault("bounced_at", None)
+    tracking.setdefault("complained", False)
+    tracking.setdefault("complained_at", None)
+    tracking.setdefault("unsubscribed", False)
+    tracking.setdefault("unsubscribed_at", None)
     tracking.setdefault("open_count", 0)
     tracking.setdefault("click_count", 0)
 
@@ -3878,10 +5562,35 @@ def apply_tracking_event(existing, event_type, now):
         if not terminal and TRACKING_RANK.get(status, 0) < TRACKING_RANK["clicked"]:
             status = "clicked"
     elif event_type == "email.bounced":
-        status = "bounced"
         tracking["bounced"] = True
+        tracking["bounced_at"] = tracking.get("bounced_at") or now
+        bounce = {}
+        if isinstance(metadata, dict):
+            raw_bounce = metadata.get("bounce")
+            if isinstance(raw_bounce, dict):
+                bounce.update(raw_bounce)
+            for key in ("bounce_type", "bounce_subtype", "bounce_message"):
+                if metadata.get(key) not in (None, ""):
+                    bounce[key] = metadata.get(key)
+        bounce_type = str(bounce.get("bounce_type") or bounce.get("type") or "").strip().lower()
+        if bounce_type not in ("hard", "soft", "undetermined", "unknown"):
+            bounce_type = "unknown"
+        tracking["bounce_type"] = bounce_type
+        if bounce.get("bounce_subtype") or bounce.get("subtype"):
+            tracking["bounce_subtype"] = str(bounce.get("bounce_subtype") or bounce.get("subtype"))[:80]
+        if bounce.get("bounce_message") or bounce.get("message"):
+            tracking["bounce_message"] = str(bounce.get("bounce_message") or bounce.get("message"))[:300]
+        if not terminal or status == "unsubscribed":
+            status = "bounced"
     elif event_type == "email.complained":
+        tracking["complained"] = True
+        tracking["complained_at"] = tracking.get("complained_at") or now
         status = "complained"
+    elif event_type in ("email.unsubscribed", "email.unsubscribe"):
+        tracking["unsubscribed"] = True
+        tracking["unsubscribed_at"] = tracking.get("unsubscribed_at") or now
+        if not terminal or status in ("sent", "delivered", "opened", "clicked"):
+            status = "unsubscribed"
     elif event_type == "email.sent":
         if not tracking.get("status"):
             status = "sent"
@@ -3979,7 +5688,7 @@ async def resend_webhook(request: Request):
         if not lead:
             return {"status": "ignored", "reason": "lead not found"}
         existing = lead.get("email_tracking")
-        latest_tracking = apply_tracking_event(existing, event_type, now)
+        latest_tracking = apply_tracking_event(existing, event_type, now, metadata=data)
         cas_filter = {"id": lead_id}
         if existing is None:
             cas_filter["email_tracking"] = {"$exists": False}
@@ -3995,6 +5704,122 @@ async def resend_webhook(request: Request):
             break
     if not updated:
         raise HTTPException(status_code=503, detail="Tracking update conflicted; retry the webhook")
+
+    # Deliverability and compliance side effects for terminal recipient events.
+    if event_type in ("email.bounced", "email.complained", "email.unsubscribed", "email.unsubscribe"):
+        compliance_lead = await db.leads.find_one(
+            {"id": lead_id},
+            {"_id": 0, "id": 1, "job_id": 1, "email": 1},
+        )
+        recipient = (
+            tracking.get("recipient")
+            or (compliance_lead or {}).get("email")
+            or ""
+        )
+        masked = _mask_email(recipient) if recipient else "***"
+        compliance_job = (compliance_lead or {}).get("job_id") or tracking.get("job_id")
+        suppression_result = None
+        if event_type == "email.bounced":
+            bounce = data.get("bounce") if isinstance(data.get("bounce"), dict) else {}
+            bounce_type = str(bounce.get("type") or data.get("bounce_type") or "unknown")[:40]
+            suppression_result = await add_email_suppression(
+                recipient,
+                "bounced",
+                lead_id=lead_id,
+                job_id=compliance_job,
+                source="resend_webhook",
+                details={"bounce_type": bounce_type, "email_id": email_id},
+            )
+            await mark_lead_suppressed_flags(
+                lead_id,
+                "bounced",
+                note=f"Email bounced ({bounce_type}) on {now[:10]}",
+            )
+            await record_audit_event(
+                "email.bounced",
+                f"Email to {masked} bounced ({bounce_type})",
+                job_id=compliance_job,
+                lead_id=lead_id,
+                entity_type="lead",
+                entity_id=lead_id,
+                actor="system",
+                details={
+                    "email_id": email_id,
+                    "email_masked": masked,
+                    "bounce_type": bounce_type,
+                    "suppression_created": bool(suppression_result.get("created")),
+                },
+            )
+        elif event_type == "email.complained":
+            suppression_result = await add_email_suppression(
+                recipient,
+                "complained",
+                lead_id=lead_id,
+                job_id=compliance_job,
+                source="resend_webhook",
+                details={"email_id": email_id},
+            )
+            await mark_lead_suppressed_flags(
+                lead_id,
+                "complained",
+                opt_out=True,
+                opt_out_reason="complaint",
+                note=f"Email complaint recorded on {now[:10]}",
+            )
+            await record_audit_event(
+                "email.complained",
+                f"Spam complaint recorded for {masked}",
+                job_id=compliance_job,
+                lead_id=lead_id,
+                entity_type="lead",
+                entity_id=lead_id,
+                actor="system",
+                details={
+                    "email_id": email_id,
+                    "email_masked": masked,
+                    "suppression_created": bool(suppression_result.get("created")),
+                },
+            )
+        else:
+            suppression_result = await add_email_suppression(
+                recipient,
+                "unsubscribed",
+                lead_id=lead_id,
+                job_id=compliance_job,
+                source="resend_webhook",
+                details={"email_id": email_id},
+            )
+            await mark_lead_opt_out(lead_id, "unsubscribe")
+            await record_audit_event(
+                "email.unsubscribed",
+                f"Unsubscribed {masked} from outreach emails",
+                job_id=compliance_job,
+                lead_id=lead_id,
+                entity_type="lead",
+                entity_id=lead_id,
+                actor="system",
+                details={
+                    "email_id": email_id,
+                    "email_masked": masked,
+                    "source": "resend_webhook",
+                    "suppression_created": bool(suppression_result.get("created")),
+                },
+            )
+        if suppression_result and suppression_result.get("created"):
+            await record_audit_event(
+                "email.suppressed",
+                f"Added {suppression_result.get('reason')} suppression for {masked}",
+                job_id=compliance_job,
+                lead_id=lead_id,
+                entity_type="lead",
+                entity_id=lead_id,
+                actor="system",
+                details={
+                    "email_masked": masked,
+                    "reason": suppression_result.get("reason"),
+                    "source": "resend_webhook",
+                },
+            )
 
     # Auto-mark interested only for real clicks on a live lead and a deliverable email.
     if event_type == "email.clicked" and latest_tracking.get("status") not in TERMINAL_TRACKING_STATUSES:
@@ -4029,7 +5854,12 @@ async def get_lead_tracking(lead_id: str):
     """Get email tracking events for a lead."""
     lead = await db.leads.find_one(
         {"id": lead_id},
-        {"_id": 0, "id": 1, "email_tracking": 1, "outreach_email_id": 1, "outreach_history": 1},
+        {
+            "_id": 0, "id": 1, "email": 1, "email_tracking": 1,
+            "outreach_email_id": 1, "outreach_history": 1,
+            "email_opt_out": 1, "email_opt_out_at": 1, "email_opt_out_reason": 1,
+            "email_suppressed": 1, "email_suppressed_at": 1, "email_suppressed_reason": 1,
+        },
     )
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")
@@ -4038,12 +5868,37 @@ async def get_lead_tracking(lead_id: str):
         {"lead_id": lead_id}, {"_id": 0}
     ).sort("received_at", -1).to_list(50)
 
+    tracking = lead.get("email_tracking") or {}
+    candidate_emails = {
+        _normalize_email_value(lead.get("email")),
+        _normalize_email_value(tracking.get("recipient")),
+    }
+    candidate_emails = [value for value in candidate_emails if value and "@" in value]
+    address_suppression = None
+    suppressions = getattr(db, "email_suppressions", None)
+    if candidate_emails and suppressions is not None:
+        address_suppression = await suppressions.find_one(
+            {"email_lower": {"$in": candidate_emails}}, {"_id": 0}
+        )
+    suppression = {
+        "email_opt_out": bool(lead.get("email_opt_out")),
+        "email_opt_out_at": lead.get("email_opt_out_at"),
+        "email_opt_out_reason": lead.get("email_opt_out_reason"),
+        "email_suppressed": bool(lead.get("email_suppressed")),
+        "email_suppressed_reason": lead.get("email_suppressed_reason"),
+        "email_suppressed_at": lead.get("email_suppressed_at"),
+        "address_suppressed": bool(address_suppression),
+        "address_suppression_reason": (address_suppression or {}).get("reason"),
+        "address_suppressed_at": (address_suppression or {}).get("created_at"),
+    }
+
     return {
         "lead_id": lead.get("id"),
         "tracking": lead.get("email_tracking"),
         "outreach_email_id": lead.get("outreach_email_id"),
         "outreach_history": lead.get("outreach_history") or [],
         "events": events,
+        "suppression": suppression,
     }
 
 
@@ -4162,6 +6017,9 @@ async def get_all_leads(filter_type: str = "all", page: int = 1, per_page: int =
             "location": job_info.get("location", ""),
             "created_at": job_info.get("created_at", ""),
         }
+    leads = [
+        _decorate_lead(_strip_lead_internal_fields(lead)) for lead in leads
+    ]
 
     return {
         "leads": leads,
@@ -4196,8 +6054,10 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
                 "location_errors": [],
             }},
         )
+        await _raise_if_job_cancelled(job_id)
 
         for loc_idx, location in enumerate(locations):
+            await _raise_if_job_cancelled(job_id)
             current_location = location
             stage = "start_location"
             loc_label = f"[{loc_idx + 1}/{total_locations}] {location}"
@@ -4237,9 +6097,12 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
 
                         stage = "load_details"
                         for idx, listing in enumerate(listings):
+                            await _raise_if_job_cancelled(job_id)
                             try:
                                 result = await extract_listing_result(page, listing, location)
                                 results.append(result)
+                            except JobCancelled:
+                                raise
                             except Exception as e:
                                 await record_error(
                                     "batch_scrape",
@@ -4283,6 +6146,8 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
 
                     await browser.close()
 
+            except JobCancelled:
+                raise
             except Exception as e:
                 error_entry = await record_job_error(
                     job_id,
@@ -4309,6 +6174,7 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
 
             # Save leads for this location
             stage = "save_leads"
+            await _raise_if_job_cancelled(job_id)
             for result in results:
                 identity = scrape_result_identity(result)
                 if identity and identity in seen_batch_identities:
@@ -4348,6 +6214,7 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
                 all_leads.append(lead)
 
         if all_leads:
+            await _raise_if_job_cancelled(job_id)
             await db.leads.insert_many(all_leads)
 
         if location_errors and len(location_errors) >= total_locations:
@@ -4400,6 +6267,12 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
                 f"{total_locations} locations ({len(location_errors)} failed)"
             )
 
+    except JobCancelled:
+        await _finalize_cancelled_scrape_job(
+            job_id, f"Batch scrape {job_id} cancelled by user"
+        )
+        logger.info(f"Batch scrape {job_id} cancelled by user")
+        return
     except Exception as e:
         error_id = None
         try:
@@ -4533,8 +6406,25 @@ async def scheduler_loop():
                     "progress": 0,
                     "error_message": None,
                     "schedule_id": schedule["id"],
+                    "cancel_requested": False,
+                    "cancel_requested_at": None,
+                    "owner_cancel_requested": False,
+                    "owner_cancel_requested_at": None,
                 }
                 await db.scrape_jobs.insert_one(job)
+                await record_audit_event(
+                    "job.created",
+                    f"Scheduled scrape job created for {schedule['category']} in {schedule['location']}",
+                    job_id=job_id,
+                    entity_type="job",
+                    entity_id=job_id,
+                    details={
+                        "category": schedule["category"],
+                        "location": schedule["location"],
+                        "schedule_id": schedule["id"],
+                        "source": "schedule",
+                    },
+                )
 
                 if GOOGLE_PLACES_KEY:
                     asyncio.create_task(run_scrape_job_places_api(job_id, schedule["category"], schedule["location"]))
@@ -4562,8 +6452,26 @@ async def recover_interrupted_tasks():
         },
         {"_id": 0},
     ).to_list(None)
+    handled = set()
     for job in stuck:
+        handled.add(job.get("id"))
         previous = job.get("status")
+        if job.get("cancel_requested"):
+            task_name = job.get("active_task") or previous
+            if previous in derived_statuses or job.get("active_task"):
+                await _finalize_cancelled_derived_task(
+                    job["id"],
+                    {"id": job["id"]},
+                    task_name,
+                    f"{task_name} task for job {job['id']} was cancelled by user before restart",
+                )
+            else:
+                await _finalize_cancelled_scrape_job(
+                    job["id"],
+                    f"Scrape job {job['id']} was cancelled by user before restart",
+                )
+            recovered += 1
+            continue
         message = (
             f"The previous {job.get('active_task') or previous} task was interrupted "
             "by a server restart. Re-run it if needed."
@@ -4576,6 +6484,8 @@ async def recover_interrupted_tasks():
                 "active_run_id": None,
                 "active_started_at": None,
                 "warning_message": message,
+                "cancel_requested": False,
+                "cancel_requested_at": None,
             }},
         )
         await record_error(
@@ -4587,6 +6497,23 @@ async def recover_interrupted_tasks():
             category=job.get("category"),
             location=job.get("location"),
             context={"previous_status": previous, "active_task": job.get("active_task")},
+        )
+        recovered += 1
+
+    # Active scrape jobs that were cancelled by the user shortly before a restart.
+    cancelled_jobs = await db.scrape_jobs.find(
+        {
+            "cancel_requested": True,
+            "status": {"$in": ["pending", "scraping"]},
+        },
+        {"_id": 0},
+    ).to_list(None)
+    for job in cancelled_jobs:
+        if job.get("id") in handled:
+            continue
+        await _finalize_cancelled_scrape_job(
+            job["id"],
+            f"Scrape job {job['id']} was cancelled by user before restart",
         )
         recovered += 1
 
@@ -4603,6 +6530,27 @@ async def recover_interrupted_tasks():
         {"_id": 0},
     ).to_list(None)
     for job in owner_stuck:
+        if job.get("owner_cancel_requested"):
+            await db.scrape_jobs.update_one(
+                {"id": job["id"]},
+                {"$set": {
+                    "owner_status": "cancelled",
+                    "owner_error": "Cancelled by user",
+                    "owner_completed_at": now,
+                    "owner_cancel_requested": False,
+                    "owner_cancel_requested_at": None,
+                }},
+            )
+            await record_audit_event(
+                "owner.investigation.cancelled",
+                f"Owner lookup for job {job['id']} was cancelled by user before restart",
+                job_id=job["id"],
+                entity_type="job",
+                entity_id=job["id"],
+                details={"source": "startup_recovery"},
+            )
+            recovered += 1
+            continue
         message = "Owner lookup was interrupted by a server restart. Run it again to finish."
         await db.scrape_jobs.update_one(
             {"id": job["id"]},
@@ -4610,6 +6558,8 @@ async def recover_interrupted_tasks():
                 "owner_status": "error",
                 "owner_error": message,
                 "owner_completed_at": now,
+                "owner_cancel_requested": False,
+                "owner_cancel_requested_at": None,
             }},
         )
         await record_error(
@@ -4649,6 +6599,2894 @@ async def backfill_lead_identities():
     return updated
 
 
+# ========================================================
+# REVIEW WORKFLOW, LEAD OPERATIONS, AND OUTREACH COMPLIANCE
+# ========================================================
+
+REVIEW_QUEUE_REASONS = (
+    "error",
+    "not_found",
+    "needs_review",
+    "low_confidence",
+    "partial",
+    "unreviewed",
+)
+REVIEW_QUEUE_SEVERITY = {
+    "error": 0,
+    "not_found": 1,
+    "needs_review": 2,
+    "low_confidence": 3,
+    "partial": 4,
+    "unreviewed": 5,
+    "approved": 8,
+    "overridden": 9,
+    "rejected": 10,
+}
+
+
+async def _update_many_safe(collection, query, update):
+    """Update many documents, falling back to per-document updates for stubs."""
+    if collection is None:
+        return 0
+    updater = getattr(collection, "update_many", None)
+    if updater is not None:
+        result = await updater(query, update)
+        return int(getattr(result, "modified_count", 0) or 0)
+    modified = 0
+    cursor = collection.find(query)
+    docs = await cursor.to_list(None)
+    for doc in docs:
+        result = await collection.update_one({"_id": doc["_id"]}, update)
+        modified += int(getattr(result, "modified_count", 0) or 0)
+    return modified
+
+
+def _duplicate_components(leads):
+    """Build duplicate components from shared phone or name + address keys."""
+    by_id = {}
+    for lead in leads or []:
+        if isinstance(lead, dict) and lead.get("id"):
+            by_id[lead["id"]] = lead
+    parent = {lead_id: lead_id for lead_id in by_id}
+
+    def find(lead_id):
+        while parent[lead_id] != lead_id:
+            parent[lead_id] = parent[parent[lead_id]]
+            lead_id = parent[lead_id]
+        return lead_id
+
+    def union(left, right):
+        root_left, root_right = find(left), find(right)
+        if root_left != root_right:
+            parent[root_right] = root_left
+
+    phone_groups = {}
+    address_groups = {}
+    for lead_id, lead in by_id.items():
+        identity = lead_identity_fields(lead)
+        phone = identity.get("phone_normalized") or ""
+        name = identity.get("name_normalized") or ""
+        address = identity.get("address_normalized") or ""
+        if len(phone) >= 7:
+            phone_groups.setdefault(phone, []).append(lead_id)
+        if name and len(address) > 10:
+            address_groups.setdefault((name, address), []).append(lead_id)
+
+    for ids in phone_groups.values():
+        for other in ids[1:]:
+            union(ids[0], other)
+    for ids in address_groups.values():
+        for other in ids[1:]:
+            union(ids[0], other)
+
+    components = {}
+    for lead_id in by_id:
+        components.setdefault(find(lead_id), []).append(lead_id)
+
+    result = []
+    for root, lead_ids in components.items():
+        shared_phones = []
+        shared_name_addresses = []
+        for phone, ids in phone_groups.items():
+            if len(ids) > 1 and find(ids[0]) == root:
+                raw_phone = str(by_id[ids[0]].get("phone") or "").strip()
+                if raw_phone and raw_phone not in shared_phones:
+                    shared_phones.append(raw_phone)
+        for key, ids in address_groups.items():
+            if len(ids) > 1 and find(ids[0]) == root:
+                first = by_id[ids[0]]
+                label = (
+                    f"{str(first.get('name') or '').strip()} | "
+                    f"{str(first.get('address') or '').strip()}"
+                )
+                if label not in shared_name_addresses:
+                    shared_name_addresses.append(label)
+        match_reasons = []
+        if shared_phones:
+            match_reasons.append("shared phone")
+        if shared_name_addresses:
+            match_reasons.append("shared name + address")
+        ordered_leads = [by_id[lead_id] for lead_id in sorted(lead_ids)]
+        result.append({
+            "lead_ids": sorted(lead_ids),
+            "leads": ordered_leads,
+            "shared_phones": shared_phones,
+            "shared_name_addresses": shared_name_addresses,
+            "match_reasons": match_reasons,
+        })
+    return result
+
+
+async def _job_lookup_map():
+    jobs = await db.scrape_jobs.find(
+        {}, {"_id": 0, "id": 1, "category": 1, "location": 1, "owner_status": 1}
+    ).to_list(None)
+    return {job["id"]: job for job in jobs if job.get("id")}
+
+
+@api_router.patch("/leads/{lead_id}/owner-review")
+async def review_lead_owner(lead_id: str, body: OwnerReviewRequest):
+    """Record a human review decision or a manual owner override."""
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    now = _now_iso()
+    reviewer = (body.reviewer or "").strip() or "Manual reviewer"
+    action = body.action
+    existing_review = dict(lead.get("owner_review") or {})
+    existing_override = existing_review.get("override")
+    note = body.note or ""
+    updates = {}
+    unsets = {}
+    details = {"action": action, "reviewer": reviewer}
+    lead_name = lead.get("name") or lead_id
+
+    if action == "approve":
+        if not _effective_owner_name(lead):
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot approve a lead without an owner name",
+            )
+        owner = lead.get("owner_info") or {}
+        is_override = _owner_review_has_override(lead) or owner.get("origin") == "manual_override"
+        status = "overridden" if is_override else "approved"
+        review = {
+            "status": status,
+            "note": note,
+            "reviewer": reviewer,
+            "reviewed_at": now,
+            "override": existing_override if is_override else None,
+        }
+        updates = {"owner_review": review, "owner_reviewed_at": now}
+        event_action = "owner.review.approved"
+        summary = f"Owner approved for {lead_name}: {_effective_owner_name(lead)}"
+        details.update({
+            "status": status,
+            "owner_name": _effective_owner_name(lead),
+            "confidence_score": _owner_confidence_score(owner),
+        })
+    elif action == "reject":
+        review = {
+            "status": "rejected",
+            "note": note,
+            "reviewer": reviewer,
+            "reviewed_at": now,
+            "override": None,
+        }
+        updates = {"owner_review": review, "owner_reviewed_at": now}
+        auto_owner = lead.get("auto_owner_info")
+        if isinstance(auto_owner, dict) and auto_owner:
+            updates["owner_info"] = dict(auto_owner)
+        elif existing_override or (lead.get("owner_info") or {}).get("origin") == "manual_override":
+            updates["owner_info"] = {}
+        event_action = "owner.review.rejected"
+        summary = f"Owner rejected for {lead_name}"
+        details.update({"status": "rejected"})
+    elif action == "needs_review":
+        review = {
+            "status": "needs_review",
+            "note": note,
+            "reviewer": reviewer,
+            "reviewed_at": now,
+            "override": existing_override,
+        }
+        updates = {"owner_review": review, "owner_reviewed_at": now}
+        event_action = "owner.review.needs_review"
+        summary = f"Owner flagged for more review: {lead_name}"
+        details.update({"status": "needs_review"})
+    elif action == "reset":
+        review = {
+            "status": "unreviewed",
+            "note": "",
+            "reviewer": "",
+            "reviewed_at": None,
+            "override": None,
+        }
+        updates = {"owner_review": review, "owner_reviewed_at": None}
+        unsets["auto_owner_info"] = ""
+        if "auto_owner_info" in lead:
+            updates["owner_info"] = dict(lead.get("auto_owner_info") or {})
+        elif existing_override or (lead.get("owner_info") or {}).get("origin") == "manual_override":
+            updates["owner_info"] = {}
+        event_action = "owner.review.reset"
+        summary = f"Owner review reset for {lead_name}"
+        details.update({"status": "unreviewed"})
+    else:
+        # action == "override"
+        if not body.owner_name:
+            raise HTTPException(
+                status_code=400,
+                detail="owner_name is required for a manual override",
+            )
+        score, label = _normalize_override_confidence(body.confidence)
+        if score is None:
+            raise HTTPException(
+                status_code=400,
+                detail="confidence must be high, medium, low, or a number from 0 to 100",
+            )
+        auto_owner = lead.get("auto_owner_info")
+        if isinstance(auto_owner, dict) and "auto_owner_info" in lead:
+            snapshot = dict(auto_owner)
+        else:
+            snapshot = dict(lead.get("owner_info") or {})
+        owner = dict(snapshot)
+        owner.update({
+            "owner_name": body.owner_name,
+            "owner_title": body.owner_title or "",
+            "personal_email": body.email or "",
+            "personal_phone": body.phone or "",
+            "linkedin_url": body.linkedin_url or "",
+            "evidence": body.evidence or "",
+            "evidence_url": body.evidence_url or "",
+            "confidence": label,
+            "confidence_score": score,
+            "status": "found",
+            "origin": "manual_override",
+            "source": "Manual review",
+            "error": "",
+            "checked_at": now,
+            "discovered_at": now,
+            "overridden_at": now,
+        })
+        override_payload = {
+            "owner_name": body.owner_name,
+            "owner_title": body.owner_title or "",
+            "email": body.email or "",
+            "phone": body.phone or "",
+            "linkedin_url": body.linkedin_url or "",
+            "evidence": body.evidence or "",
+            "evidence_url": body.evidence_url or "",
+            "confidence": label,
+            "confidence_score": score,
+        }
+        review = {
+            "status": "overridden",
+            "note": note,
+            "reviewer": reviewer,
+            "reviewed_at": now,
+            "override": override_payload,
+        }
+        updates = {
+            "owner_info": owner,
+            "owner_review": review,
+            "auto_owner_info": snapshot,
+            "owner_investigated_at": lead.get("owner_investigated_at") or now,
+            "owner_reviewed_at": now,
+        }
+        event_action = "owner.review.overridden"
+        summary = f"Owner manually overridden for {lead_name}: {body.owner_name}"
+        details.update({
+            "status": "overridden",
+            "owner_name": body.owner_name,
+            "owner_title": body.owner_title or "",
+            "confidence": label,
+            "confidence_score": score,
+            "email_masked": _mask_email(body.email) if body.email else "",
+            "has_evidence": bool(body.evidence),
+        })
+
+    update_doc = {"$set": updates}
+    if unsets:
+        update_doc["$unset"] = unsets
+    result = await db.leads.update_one({"id": lead_id}, update_doc)
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    await record_audit_event(
+        event_action,
+        summary,
+        job_id=lead.get("job_id"),
+        lead_id=lead_id,
+        entity_type="lead",
+        entity_id=lead_id,
+        details=details,
+    )
+
+    fresh = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not fresh:
+        fresh = dict(lead)
+        fresh.update(updates)
+        for key in unsets:
+            fresh.pop(key, None)
+    decorated = _decorate_lead(_strip_lead_internal_fields(fresh))
+    return {
+        "status": "updated",
+        "lead_id": lead_id,
+        "lead": decorated,
+        "owner_review": decorated["owner_review"],
+        "owner_info": decorated["owner_info"],
+        "confidence_score": decorated["confidence_score"],
+        "evidence_snippets": decorated["evidence_snippets"],
+    }
+
+
+@api_router.get("/review/queue")
+async def get_review_queue(
+    job_id: Optional[str] = None,
+    reason: str = "all",
+    status: Optional[str] = None,
+    page: int = 1,
+    per_page: int = 50,
+    include_reviewed: bool = False,
+):
+    """Return leads that need a human owner-review decision, worst first."""
+    if page < 1:
+        raise HTTPException(status_code=400, detail="page must be 1 or greater")
+    if per_page < 1 or per_page > 200:
+        raise HTTPException(status_code=400, detail="per_page must be between 1 and 200")
+
+    job_id = (job_id or "").strip() or None
+    reason_filter = (reason or "all").strip().lower()
+    allowed_reasons = {"all", *REVIEW_QUEUE_REASONS, *OWNER_REVIEW_STATUSES}
+    if reason_filter not in allowed_reasons:
+        raise HTTPException(status_code=400, detail="Invalid review queue reason")
+    status_filter = (status or "").strip().lower()
+    if status_filter in ("", "all"):
+        status_filter = None
+    elif status_filter not in OWNER_REVIEW_STATUSES:
+        raise HTTPException(status_code=400, detail="Invalid owner review status")
+
+    if job_id:
+        job_doc = await db.scrape_jobs.find_one(
+            {"id": job_id},
+            {"_id": 0, "id": 1, "category": 1, "location": 1, "owner_status": 1},
+        )
+        if not job_doc:
+            raise HTTPException(status_code=404, detail="Job not found")
+        jobs_map = {job_id: job_doc}
+        lead_query = {"job_id": job_id}
+    else:
+        jobs_map = await _job_lookup_map()
+        lead_query = {}
+
+    raw_leads = await db.leads.find(lead_query, {"_id": 0}).to_list(None)
+    scoped = []
+    by_status = {key: 0 for key in OWNER_REVIEW_STATUSES}
+    by_status["all"] = len(raw_leads)
+    by_reason = {"all": 0}
+    by_reason.update({key: 0 for key in REVIEW_QUEUE_REASONS})
+
+    for raw in raw_leads:
+        lead = _decorate_lead(_strip_lead_internal_fields(raw))
+        job_info = jobs_map.get(lead.get("job_id")) or {}
+        lead["job"] = {
+            "id": job_info.get("id") or lead.get("job_id"),
+            "category": job_info.get("category") or lead.get("category") or "",
+            "location": job_info.get("location") or lead.get("location") or "",
+            "owner_status": job_info.get("owner_status"),
+        }
+        lead["queue_reasons"] = _owner_review_queue_reasons(
+            lead, job_info.get("owner_status")
+        )
+        lead["owner_review_status"] = _owner_review_status(lead)
+        by_status[lead["owner_review_status"]] = by_status.get(lead["owner_review_status"], 0) + 1
+        if lead["queue_reasons"]:
+            by_reason["all"] += 1
+            for queue_reason in set(lead["queue_reasons"]):
+                if queue_reason in by_reason:
+                    by_reason[queue_reason] += 1
+        scoped.append(lead)
+
+    include_done = (
+        bool(include_reviewed)
+        or status_filter in OWNER_REVIEW_DONE_STATUSES
+        or reason_filter in OWNER_REVIEW_DONE_STATUSES
+    )
+    pool = list(scoped) if include_done else [
+        lead for lead in scoped if lead["queue_reasons"]
+    ]
+    if reason_filter != "all":
+        if reason_filter in OWNER_REVIEW_DONE_STATUSES:
+            pool = [
+                lead for lead in pool
+                if lead["owner_review_status"] == reason_filter
+            ]
+        else:
+            pool = [
+                lead for lead in pool if reason_filter in lead["queue_reasons"]
+            ]
+    if status_filter:
+        pool = [
+            lead for lead in pool if lead["owner_review_status"] == status_filter
+        ]
+
+    def queue_sort_key(lead):
+        reasons = lead.get("queue_reasons") or []
+        if reasons:
+            severity = min(REVIEW_QUEUE_SEVERITY.get(item, 99) for item in reasons)
+        else:
+            severity = REVIEW_QUEUE_SEVERITY.get(lead.get("owner_review_status"), 99)
+        try:
+            score = float(lead.get("lead_score") or 0)
+        except (TypeError, ValueError):
+            score = 0.0
+        return (
+            severity,
+            -score,
+            str(lead.get("name") or "").casefold(),
+            str(lead.get("id") or ""),
+        )
+
+    pool.sort(key=queue_sort_key)
+    total = len(pool)
+    total_pages = (total + per_page - 1) // per_page if total else 0
+    start = (page - 1) * per_page
+    items = pool[start:start + per_page]
+    counts = {
+        "total": len(scoped),
+        "all": len(scoped),
+        "actionable": by_reason["all"],
+        "by_status": by_status,
+        "by_reason": by_reason,
+    }
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": total_pages,
+        "counts": counts,
+        "by_status": by_status,
+        "by_reason": by_reason,
+        "by_review_status": by_status,
+        "job_id": job_id,
+        "reason": reason_filter,
+        "status": status_filter,
+        "include_reviewed": include_done,
+    }
+
+
+@api_router.get("/duplicates")
+async def list_duplicate_groups(job_id: Optional[str] = None, limit: int = 100):
+    """List cross-job duplicate lead groups detected by identity keys."""
+    if limit < 1 or limit > 500:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
+    job_id = (job_id or "").strip() or None
+    all_leads = await db.leads.find({}, {"_id": 0}).to_list(None)
+    jobs_map = await _job_lookup_map()
+    components = _duplicate_components(all_leads)
+
+    groups = []
+    for component in components:
+        lead_ids = component["lead_ids"]
+        if len(lead_ids) < 2:
+            continue
+        component_leads = component["leads"]
+        job_ids = {
+            lead.get("job_id") for lead in component_leads if lead.get("job_id")
+        }
+        if len(job_ids) < 2:
+            continue
+        if job_id and job_id not in job_ids:
+            continue
+        recommended = _duplicate_recommended_primary(component_leads)
+        ordered = [recommended] + sorted(
+            [lead for lead in component_leads if lead.get("id") != recommended.get("id")],
+            key=lambda lead: str(lead.get("id") or ""),
+        )
+        group_id = hashlib.sha1(",".join(lead_ids).encode("utf-8")).hexdigest()[:12]
+        groups.append({
+            "id": group_id,
+            "lead_ids": [lead.get("id") for lead in ordered],
+            "leads": [
+                _decorate_lead(_strip_lead_internal_fields(lead)) for lead in ordered
+            ],
+            "recommended_primary_id": recommended.get("id"),
+            "recommended_primary_name": recommended.get("name") or "",
+            "match_reasons": component["match_reasons"],
+            "shared_phones": component["shared_phones"],
+            "shared_name_addresses": component["shared_name_addresses"],
+            "jobs": [
+                jobs_map[jid] for jid in sorted(job_ids) if jid in jobs_map
+            ],
+        })
+
+    groups.sort(
+        key=lambda group: (
+            -len(group["lead_ids"]),
+            str(group["lead_ids"][0] if group["lead_ids"] else ""),
+        )
+    )
+    total_groups = len(groups)
+    total_duplicate_leads = sum(len(group["lead_ids"]) for group in groups)
+    paged_groups = groups[:limit]
+    return {
+        "groups": paged_groups,
+        "total_groups": total_groups,
+        "total_duplicate_leads": total_duplicate_leads,
+        "scanned_leads": len(all_leads),
+        "limit": limit,
+        "job_id": job_id,
+        "jobs": jobs_map,
+    }
+
+
+@api_router.post("/duplicates/resolve")
+async def resolve_duplicate_groups(body: DuplicateResolveRequest):
+    """Preview (dry run) or merge duplicate leads into the chosen primaries."""
+    seen_ids = set()
+    for group in body.groups:
+        if group.primary_lead_id in group.duplicate_lead_ids:
+            raise HTTPException(
+                status_code=400,
+                detail="A lead cannot be both the primary and a duplicate in the same group",
+            )
+        ids = [group.primary_lead_id, *group.duplicate_lead_ids]
+        for lead_id in ids:
+            if lead_id in seen_ids:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Each lead may appear only once across duplicate groups",
+                )
+            seen_ids.add(lead_id)
+
+    requested_ids = list(seen_ids)
+    referenced = await db.leads.find(
+        {"id": {"$in": requested_ids}}, {"_id": 0}
+    ).to_list(None)
+    leads_by_id = {lead["id"]: lead for lead in referenced if lead.get("id")}
+    missing = [lead_id for lead_id in requested_ids if lead_id not in leads_by_id]
+    if missing:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Lead not found: {', '.join(sorted(missing))}",
+        )
+
+    all_leads = await db.leads.find({}, {"_id": 0}).to_list(None)
+    components = _duplicate_components(all_leads)
+    component_by_id = {}
+    for index, component in enumerate(components):
+        for lead_id in component["lead_ids"]:
+            component_by_id[lead_id] = index
+    for group in body.groups:
+        primary_component = component_by_id.get(group.primary_lead_id)
+        for duplicate_id in group.duplicate_lead_ids:
+            if component_by_id.get(duplicate_id) != primary_component:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Leads {group.primary_lead_id} and {duplicate_id} "
+                        "are not detected as duplicates"
+                    ),
+                )
+
+    now = _now_iso()
+    previews = []
+    merged_primaries = []
+    merged_count = 0
+
+    for group in body.groups:
+        primary = dict(leads_by_id[group.primary_lead_id])
+        primary.pop("_id", None)
+        changed_fields = []
+        for duplicate_id in group.duplicate_lead_ids:
+            duplicate = leads_by_id[duplicate_id]
+            for field in _apply_merged_fields(primary, duplicate):
+                if field not in changed_fields:
+                    changed_fields.append(field)
+        primary.update(lead_identity_fields(primary))
+        new_score, new_reasons = score_with_review_analysis(primary)
+        primary["lead_score"] = new_score
+        primary["score_reasons"] = new_reasons
+        primary["updated_at"] = now
+        primary.pop("_id", None)
+        decorated = _decorate_lead(_strip_lead_internal_fields(primary))
+        previews.append({
+            "primary_lead_id": group.primary_lead_id,
+            "duplicate_lead_ids": list(group.duplicate_lead_ids),
+            "fields_changed": changed_fields,
+            "preview": decorated,
+        })
+        merged_primaries.append((group, primary, changed_fields, decorated))
+        merged_count += len(group.duplicate_lead_ids)
+
+    if body.dry_run:
+        return {
+            "status": "preview",
+            "dry_run": True,
+            "merged_count": 0,
+            "would_merge_count": merged_count,
+            "groups": previews,
+            "primary": previews[0]["preview"] if previews else None,
+        }
+
+    tracking_collection = getattr(db, "email_tracking", None)
+    events_collection = getattr(db, "email_events", None)
+    tokens_collection = getattr(db, "unsubscribe_tokens", None)
+    for group, primary, changed_fields, decorated in merged_primaries:
+        primary_id = group.primary_lead_id
+        duplicate_ids = list(group.duplicate_lead_ids)
+        update_values = {
+            key: value for key, value in primary.items() if key != "_id"
+        }
+        result = await db.leads.update_one(
+            {"id": primary_id}, {"$set": update_values}
+        )
+        if result.matched_count == 0:
+            raise HTTPException(
+                status_code=404, detail=f"Lead not found: {primary_id}"
+            )
+        for collection in (tracking_collection, events_collection, tokens_collection):
+            await _update_many_safe(
+                collection,
+                {"lead_id": {"$in": duplicate_ids}},
+                {"$set": {"lead_id": primary_id}},
+            )
+        await db.leads.delete_many({"id": {"$in": duplicate_ids}})
+        for duplicate_id in duplicate_ids:
+            duplicate = leads_by_id.get(duplicate_id) or {}
+            await record_audit_event(
+                "lead.merged",
+                f"Merged duplicate lead {duplicate_id} into {primary_id}",
+                job_id=primary.get("job_id"),
+                lead_id=primary_id,
+                entity_type="lead",
+                entity_id=primary_id,
+                details={
+                    "primary_lead_id": primary_id,
+                    "duplicate_lead_id": duplicate_id,
+                    "duplicate_job_id": duplicate.get("job_id"),
+                    "fields_changed": changed_fields,
+                },
+            )
+        await record_audit_event(
+            "duplicates.resolved",
+            f"Merged {len(duplicate_ids)} duplicate lead(s) into {primary_id}",
+            job_id=primary.get("job_id"),
+            lead_id=primary_id,
+            entity_type="lead",
+            entity_id=primary_id,
+            details={
+                "primary_lead_id": primary_id,
+                "duplicate_lead_ids": duplicate_ids,
+                "fields_changed": changed_fields,
+                "duplicate_count": len(duplicate_ids),
+            },
+        )
+
+    return {
+        "status": "merged",
+        "dry_run": False,
+        "merged_count": merged_count,
+        "groups": previews,
+        "primary": previews[0]["preview"] if previews else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Cross-check / lookup tool
+# ---------------------------------------------------------------------------
+# Paste a list of leads or send structured rows and correlate them against the
+# stored lead database. The tool is read-only: it never edits leads or jobs.
+_XC_FIELD_ORDER = (
+    "name",
+    "address",
+    "phone",
+    "email",
+    "website",
+    "owner_name",
+    "owner_phone",
+    "owner_email",
+)
+_XC_FIELD_LIMITS = {
+    "name": 300,
+    "address": 300,
+    "phone": 60,
+    "email": 320,
+    "website": 1000,
+    "owner_name": 200,
+    "owner_phone": 60,
+    "owner_email": 320,
+}
+_XC_SIGNAL_ORDER = (
+    "email",
+    "owner_email",
+    "phone",
+    "owner_phone",
+    "website",
+    "name+address",
+    "name_fuzzy+address",
+    "owner_name",
+    "name",
+    "owner_name_fuzzy",
+    "name_fuzzy",
+    "address",
+)
+_XC_LEGAL_SUFFIXES = {
+    "llc",
+    "inc",
+    "incorporated",
+    "co",
+    "company",
+    "corp",
+    "corporation",
+    "ltd",
+    "limited",
+    "pllc",
+    "lp",
+    "llp",
+}
+_XC_STREET_SUFFIXES = {
+    "st",
+    "street",
+    "rd",
+    "road",
+    "ave",
+    "avenue",
+    "av",
+    "blvd",
+    "boulevard",
+    "dr",
+    "drive",
+    "ln",
+    "lane",
+    "ct",
+    "court",
+    "pl",
+    "place",
+    "pkwy",
+    "parkway",
+    "hwy",
+    "highway",
+    "cir",
+    "circle",
+    "ter",
+    "terrace",
+    "sq",
+    "square",
+    "way",
+    "trail",
+    "trl",
+}
+_XC_STREET_SUFFIX_MAP = {
+    "st": "street",
+    "rd": "road",
+    "ave": "avenue",
+    "av": "avenue",
+    "blvd": "boulevard",
+    "dr": "drive",
+    "ln": "lane",
+    "ct": "court",
+    "pl": "place",
+    "pkwy": "parkway",
+    "hwy": "highway",
+    "cir": "circle",
+    "ter": "terrace",
+    "sq": "square",
+    "trl": "trail",
+}
+_XC_ADDRESS_STOP_TOKENS = {
+    "suite",
+    "ste",
+    "unit",
+    "apt",
+    "apartment",
+    "bldg",
+    "building",
+    "floor",
+    "rm",
+    "room",
+    "lot",
+    "space",
+    "spc",
+}
+_XC_US_STATES = {
+    "al", "ak", "az", "ar", "ca", "co", "ct", "de", "fl", "ga", "hi", "id",
+    "il", "in", "ia", "ks", "ky", "la", "me", "md", "ma", "mi", "mn", "ms",
+    "mo", "mt", "ne", "nv", "nh", "nj", "nm", "ny", "nc", "nd", "oh", "ok",
+    "or", "pa", "ri", "sc", "sd", "tn", "tx", "ut", "vt", "va", "wa", "wv",
+    "wi", "wy", "dc",
+}
+_XC_HEADER_ALIASES = {
+    "name": "name",
+    "business": "name",
+    "business name": "name",
+    "company": "name",
+    "company name": "name",
+    "lead": "name",
+    "lead name": "name",
+    "organization": "name",
+    "org": "name",
+    "address": "address",
+    "address line 1": "address",
+    "street": "address",
+    "street address": "address",
+    "location": "address",
+    "addr": "address",
+    "full address": "address",
+    "phone": "phone",
+    "phone number": "phone",
+    "business phone": "phone",
+    "tel": "phone",
+    "telephone": "phone",
+    "main phone": "phone",
+    "company phone": "phone",
+    "email": "email",
+    "e mail": "email",
+    "business email": "email",
+    "email address": "email",
+    "company email": "email",
+    "website": "website",
+    "web": "website",
+    "site": "website",
+    "url": "website",
+    "website url": "website",
+    "web site": "website",
+    "domain": "website",
+    "owner": "owner_name",
+    "owner name": "owner_name",
+    "contact": "owner_name",
+    "contact name": "owner_name",
+    "principal": "owner_name",
+    "proprietor": "owner_name",
+    "owner contact": "owner_name",
+    "owner phone": "owner_phone",
+    "owner mobile": "owner_phone",
+    "owner cell": "owner_phone",
+    "personal phone": "owner_phone",
+    "contact phone": "owner_phone",
+    "owner phone number": "owner_phone",
+    "owner email": "owner_email",
+    "personal email": "owner_email",
+    "contact email": "owner_email",
+    "owner e mail": "owner_email",
+    "owner email address": "owner_email",
+}
+_XC_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+_XC_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+?1[\s.\-]?)?(?:\(\d{3}\)|\d{3})[\s.\-]?\d{3}[\s.\-]?\d{4}(?!\d)"
+)
+_XC_URL_RE = re.compile(r"(?:https?://|www\.)[^\s,;|]+", re.I)
+_XC_BARE_DOMAIN_RE = re.compile(
+    r"(?<![\w@.\-])((?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}(?:/[^\s,;|]*)?)(?=$|[\s,;|])"
+)
+_XC_OWNER_EMAIL_PREFIX_RE = re.compile(
+    r"(?:\bowner|\bpersonal|\bcontact|\bprincipal)\s*e-?mail\s*[:=]\s*([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})",
+    re.I,
+)
+_XC_OWNER_PHONE_PREFIX_RE = re.compile(
+    r"(?:\bowner|\bpersonal|\bcontact|\bprincipal)\s*(?:phone|mobile|cell|tel)\s*[:=]\s*((?:\+?1[\s.\-]?)?(?:\(\d{3}\)|\d{3})[\s.\-]?\d{3}[\s.\-]?\d{4})",
+    re.I,
+)
+_XC_OWNER_NAME_PREFIX_RE = re.compile(
+    r"(?:\bowner\s*name|\bowner|\bprincipal|\bproprietor|\bcontact\s*name|\bcontact)\s*[:=]\s*([^,;|\t\n]+)",
+    re.I,
+)
+
+
+def _xc_clean(value, limit=300):
+    if value is None:
+        return ""
+    return re.sub(r"\s+", " ", str(value)).strip()[:limit]
+
+
+def _xc_confidence(score):
+    if score >= 90:
+        return "high"
+    if score >= 60:
+        return "medium"
+    return "low"
+
+
+def _xc_header_key(value):
+    text = str(value or "").strip().lower().replace("\ufeff", "")
+    text = re.sub(r"['\u2019]s\b", "", text)
+    text = text.replace("'", "").replace("\u2019", "")
+    text = re.sub(r"[_\-./]", " ", text)
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _xc_norm_email(value):
+    text = str(value or "").strip().lower()
+    if not text or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", text):
+        return ""
+    return text
+
+
+def _xc_norm_domain(value):
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "http://" + text
+    try:
+        host = urlparse(text).hostname or ""
+    except Exception:
+        return ""
+    host = host.strip().lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    if "." not in host or len(host) < 4:
+        return ""
+    return host
+
+
+def _xc_norm_phone(value):
+    digits = re.sub(r"\D", "", str(value or ""))
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    return digits
+
+
+def _xc_phone_score(a, b, full=100, partial=85):
+    na, nb = _xc_norm_phone(a), _xc_norm_phone(b)
+    if not na or not nb:
+        return 0
+    if na == nb:
+        return full if len(na) == 10 else partial
+    if len(na) >= 7 and len(nb) >= 7 and na[-7:] == nb[-7:]:
+        return partial
+    return 0
+
+
+def _xc_norm_name(value):
+    text = str(value or "").lower().replace("&", " and ")
+    text = text.replace("'", "").replace("\u2019", "")
+    text = re.sub(r"[^a-z0-9]+", " ", text).strip()
+    tokens = text.split()
+    while len(tokens) > 1 and tokens[-1] in _XC_LEGAL_SUFFIXES:
+        tokens.pop()
+    while len(tokens) > 1 and tokens[-1] == "and":
+        tokens.pop()
+    return " ".join(tokens)
+
+
+def _xc_norm_person(value):
+    text = str(value or "").lower().replace("'", "").replace("\u2019", "")
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
+
+
+def _xc_owner_keys(value):
+    norm = _xc_norm_person(value)
+    if not norm:
+        return set()
+    keys = {norm}
+    tokens = norm.split()
+    if len(tokens) >= 2:
+        keys.add(" ".join(sorted(tokens)))
+    return keys
+
+
+def _xc_norm_address(value):
+    text = str(value or "").lower().replace("#", " ")
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    tokens = text.split()
+    result = []
+    for token in tokens:
+        if token in _XC_ADDRESS_STOP_TOKENS:
+            break
+        result.append(_XC_STREET_SUFFIX_MAP.get(token, token))
+    return " ".join(result)
+
+
+def _xc_address_matches(a, b):
+    a, b = _xc_norm_address(a), _xc_norm_address(b)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, longer = (a, b) if len(a) <= len(b) else (b, a)
+    return len(short) >= 12 and longer.startswith(short + " ")
+
+
+def _xc_looks_like_address(text):
+    value = _xc_clean(text, 300)
+    if not value:
+        return False
+    if re.match(r"^(?:p\.?\s*o\.?\s*box)\b", value, re.I):
+        return True
+    if re.match(r"^\d+\s+\S", value):
+        tokens = re.findall(r"[a-z0-9]+", value.lower())
+        if any(token in _XC_STREET_SUFFIXES for token in tokens[1:]):
+            return True
+    tokens = re.findall(r"[a-z0-9]+", value.lower())
+    if any(token in _XC_STREET_SUFFIXES for token in tokens[1:]):
+        return True
+    if any(token in _XC_ADDRESS_STOP_TOKENS for token in tokens):
+        return True
+    return False
+
+
+def _xc_looks_like_location(text):
+    value = _xc_clean(text, 300)
+    if not value:
+        return False
+    if re.search(r"\b\d{5}(?:-\d{4})?\b", value):
+        return True
+    tokens = re.findall(r"[A-Za-z]+", value)
+    if len(tokens) >= 2 and tokens[-1].lower() in _XC_US_STATES:
+        return True
+    return False
+
+
+def _xc_person_fuzzy(a_raw, b_raw):
+    a, b = _xc_norm_person(a_raw), _xc_norm_person(b_raw)
+    if not a or not b or len(a) < 5 or len(b) < 5:
+        return False
+    if a == b:
+        return True
+    at, bt = a.split(), b.split()
+    if at[0] != bt[0] and at[-1] != bt[-1]:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.88
+
+
+def _xc_detect_delimiter(line):
+    for delimiter in ("\t", "|", ";", ","):
+        if delimiter in line:
+            return delimiter
+    return None
+
+
+def _xc_split_line(line, delimiter):
+    if not delimiter:
+        return [line]
+    try:
+        return next(
+            csv.reader([line], delimiter=delimiter, quotechar='"', skipinitialspace=True)
+        )
+    except Exception:
+        return line.split(delimiter)
+
+
+def _xc_looks_like_identifier(text):
+    text = str(text or "").strip()
+    if not text:
+        return False
+    if re.search(r"@|https?://|www\.", text, re.I):
+        return True
+    if re.fullmatch(r"[+\d\s().\-]+", text):
+        digits = re.sub(r"\D", "", text)
+        if len(digits) >= 10:
+            return True
+    if " " not in text and re.search(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\.[a-z]{2,}\b", text, re.I):
+        return True
+    return False
+
+
+def _xc_header_map(cells, line):
+    mapping = {}
+    used_fields = set()
+    for index, cell in enumerate(cells):
+        field = _XC_HEADER_ALIASES.get(_xc_header_key(cell))
+        if field and field not in used_fields:
+            mapping[index] = field
+            used_fields.add(field)
+    if len(mapping) >= 2:
+        return mapping
+    if len(mapping) == 1 and len(cells) == 1 and not _xc_looks_like_identifier(line):
+        return mapping
+    return None
+
+
+def _xc_parse_freeform(text):
+    fields = {key: "" for key in _XC_FIELD_ORDER}
+    cleaned = re.sub(r"[^\S\t]+", " ", str(text or "")).strip()
+    if not cleaned:
+        return fields
+    work = cleaned
+
+    def take_prefix(pattern, field):
+        nonlocal work
+        match = pattern.search(work)
+        if match:
+            fields[field] = _xc_clean(match.group(1), _XC_FIELD_LIMITS[field])
+            work = work[: match.start()] + " " + work[match.end():]
+
+    take_prefix(_XC_OWNER_EMAIL_PREFIX_RE, "owner_email")
+    take_prefix(_XC_OWNER_PHONE_PREFIX_RE, "owner_phone")
+
+    general_emails = []
+    for match in _XC_EMAIL_RE.finditer(work):
+        value = match.group(0).strip().lower()
+        if value not in general_emails:
+            general_emails.append(value)
+    if general_emails:
+        if not fields["email"]:
+            fields["email"] = general_emails[0]
+        for value in general_emails[1:]:
+            if value != fields["email"] and not fields["owner_email"]:
+                fields["owner_email"] = value
+                break
+    work = _XC_EMAIL_RE.sub(" ", work)
+
+    general_phones = []
+    for match in _XC_PHONE_RE.finditer(work):
+        raw = _xc_clean(match.group(0), _XC_FIELD_LIMITS["phone"])
+        norm = _xc_norm_phone(raw)
+        if norm and all(norm != _xc_norm_phone(existing) for existing in general_phones):
+            general_phones.append(raw)
+    if general_phones:
+        if not fields["phone"]:
+            fields["phone"] = general_phones[0]
+        for raw in general_phones[1:]:
+            if not fields["owner_phone"]:
+                fields["owner_phone"] = raw
+                break
+    work = _XC_PHONE_RE.sub(" ", work)
+
+    match = _XC_OWNER_NAME_PREFIX_RE.search(work)
+    if match:
+        owner_value = _xc_clean(match.group(1), _XC_FIELD_LIMITS["owner_name"])
+        if owner_value:
+            fields["owner_name"] = owner_value
+        work = work[: match.start()] + " " + work[match.end():]
+
+    # Remove generic field labels so they do not become part of a name/address.
+    work = re.sub(
+        r"\b(?:business\s+|company\s+|lead\s+)?(?:phone|tel|telephone|mobile)\s*[:=]\s*",
+        " ",
+        work,
+        flags=re.I,
+    )
+    work = re.sub(
+        r"\b(?:business\s+|company\s+|lead\s+)?e-?mail(?:\s+address)?\s*[:=]\s*",
+        " ",
+        work,
+        flags=re.I,
+    )
+    work = re.sub(
+        r"\b(?:website|web\s+site|web|url|site|domain)\s*[:=]\s*",
+        " ",
+        work,
+        flags=re.I,
+    )
+    work = re.sub(
+        r"\b(?:full\s+)?(?:address|addr)\s*[:=]\s*",
+        " ",
+        work,
+        flags=re.I,
+    )
+    work = re.sub(
+        r"\b(?:business\s+name|company\s+name|lead\s+name|name)\s*[:=]\s*",
+        " ",
+        work,
+        flags=re.I,
+    )
+
+    website = ""
+    match = _XC_URL_RE.search(work)
+    if match:
+        website = match.group(0).rstrip(").,;|")
+        work = work[: match.start()] + " " + work[match.end():]
+    if not website:
+        match = _XC_BARE_DOMAIN_RE.search(work)
+        if match:
+            website = match.group(1).rstrip(").,;|")
+            work = work[: match.start()] + " " + work[match.end():]
+    if website:
+        fields["website"] = _xc_clean(website, _XC_FIELD_LIMITS["website"])
+
+    remainder = re.sub(r"[^\S\t]+", " ", work).strip(" \t\r\n,;|")
+    parts = [part.strip(" \t\r\n,;|-") for part in re.split(r"[,;|\t]", remainder)]
+    parts = [part for part in parts if part]
+
+    for part in parts:
+        part = _xc_clean(part, 300).strip(" -")
+        if not part:
+            continue
+        if not fields["name"] and not fields["address"]:
+            if re.match(r"^\d", part) and (
+                _xc_looks_like_address(part) or _xc_looks_like_location(part)
+            ):
+                fields["address"] = part
+            elif re.search(r"\s+\d", part):
+                head, tail = re.split(r"\s+(?=\d)", part, maxsplit=1)
+                fields["name"] = _xc_clean(head, _XC_FIELD_LIMITS["name"])
+                fields["address"] = _xc_clean(tail, _XC_FIELD_LIMITS["address"])
+            elif _xc_looks_like_address(part) or _xc_looks_like_location(part):
+                fields["address"] = _xc_clean(part, _XC_FIELD_LIMITS["address"])
+            else:
+                fields["name"] = _xc_clean(part, _XC_FIELD_LIMITS["name"])
+        elif not fields["name"]:
+            if (
+                _xc_looks_like_location(part)
+                or _xc_looks_like_address(part)
+                or len(part.split()) == 1
+            ):
+                fields["address"] = _xc_clean(
+                    (fields["address"] + ", " + part).strip(", "),
+                    _XC_FIELD_LIMITS["address"],
+                )
+            else:
+                fields["name"] = _xc_clean(part, _XC_FIELD_LIMITS["name"])
+        else:
+            fields["address"] = _xc_clean(
+                (fields["address"] + ", " + part).strip(", "),
+                _XC_FIELD_LIMITS["address"],
+            )
+
+    for key in _XC_FIELD_ORDER:
+        fields[key] = _xc_clean(fields[key], _XC_FIELD_LIMITS[key])
+    fields["email"] = fields["email"].lower()
+    fields["owner_email"] = fields["owner_email"].lower()
+    return fields
+
+
+def _xc_normalize_fields(raw_fields, source):
+    fields = {}
+    for key in _XC_FIELD_ORDER:
+        fields[key] = _xc_clean(raw_fields.get(key), _XC_FIELD_LIMITS[key])
+    fields["email"] = fields["email"].lower()
+    fields["owner_email"] = fields["owner_email"].lower()
+    if not any(fields.values()):
+        return None
+    return {"fields": fields, "source": source, "raw": raw_fields.get("_raw", "")}
+
+
+def _xc_parse_text(text):
+    raw_text = str(text or "").replace("\ufeff", "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.strip() for line in raw_text.split("\n")]
+    lines = [line for line in lines if line]
+    if not lines:
+        return []
+    header_map = None
+    first_delimiter = _xc_detect_delimiter(lines[0])
+    first_cells = _xc_split_line(lines[0], first_delimiter)
+    header_map = _xc_header_map(first_cells, lines[0])
+    data_lines = lines[1:] if header_map else lines
+    results = []
+    for line in data_lines:
+        delimiter = _xc_detect_delimiter(line)
+        cells = _xc_split_line(line, delimiter)
+        if header_map:
+            raw_fields = {}
+            for index, field in header_map.items():
+                if index < len(cells):
+                    raw_fields[field] = cells[index]
+            raw_fields["_raw"] = line[:500]
+            entry = _xc_normalize_fields(raw_fields, "text")
+        else:
+            if len(cells) == 1:
+                raw_fields = _xc_parse_freeform(line)
+                raw_fields = {key: raw_fields.get(key, "") for key in _XC_FIELD_ORDER}
+            else:
+                masked = [cell.replace(",", "\x1f") for cell in cells]
+                parsed = _xc_parse_freeform("\t".join(masked))
+                raw_fields = {
+                    key: str(parsed.get(key, "")).replace("\x1f", ",")
+                    for key in _XC_FIELD_ORDER
+                }
+            raw_fields["_raw"] = line[:500]
+            entry = _xc_normalize_fields(raw_fields, "text")
+        if entry:
+            results.append(entry)
+    return results
+
+
+def _xc_rows_to_inputs(rows):
+    results = []
+    for row in rows or []:
+        data = row.model_dump() if hasattr(row, "model_dump") else dict(row)
+        data["_raw"] = ""
+        entry = _xc_normalize_fields(data, "rows")
+        if entry:
+            results.append(entry)
+    return results
+
+
+def _xc_job_summary(lead, jobs_map):
+    job_id = str(lead.get("job_id") or "")
+    if not job_id:
+        return None, ""
+    job = jobs_map.get(job_id) or {}
+    return {
+        "id": job.get("id") or job_id,
+        "category": job.get("category") or "",
+        "location": job.get("location") or "",
+    }, job_id
+
+
+def _xc_number(value, kind):
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    if kind is int:
+        return int(round(number))
+    return number
+
+
+def _xc_owner_summary(lead):
+    owner_info = lead.get("owner_info") if isinstance(lead.get("owner_info"), dict) else {}
+    name = _xc_clean(owner_info.get("owner_name") or lead.get("owner_name"), 200)
+    title = _xc_clean(owner_info.get("owner_title") or lead.get("owner_title"), 200)
+    email = _xc_clean(
+        owner_info.get("personal_email") or owner_info.get("email") or lead.get("owner_email"),
+        320,
+    )
+    phone = _xc_clean(
+        owner_info.get("personal_phone") or owner_info.get("phone") or lead.get("owner_phone"),
+        60,
+    )
+    score = _owner_confidence_score(owner_info) if owner_info else 0
+    label = str(owner_info.get("confidence") or "").strip().lower()
+    if label not in ("high", "medium", "low"):
+        label = _confidence_for_score(score) if score else ""
+    return {
+        "name": name,
+        "title": title,
+        "email": email,
+        "phone": phone,
+        "confidence": label,
+        "confidence_score": score,
+        "review_status": _owner_review_status(lead),
+        "origin": _xc_clean(owner_info.get("origin"), 80),
+    }
+
+
+def _xc_lead_summary(lead, jobs_map, score, signals, evidence):
+    job, job_id = _xc_job_summary(lead, jobs_map)
+    return {
+        "lead_id": str(lead.get("id") or ""),
+        "name": _xc_clean(lead.get("name"), 300),
+        "address": _xc_clean(lead.get("address"), 300),
+        "phone": _xc_clean(lead.get("phone"), 60),
+        "email": _xc_clean(lead.get("email"), 320),
+        "website": _xc_clean(lead.get("website"), 1000),
+        "rating": _xc_number(lead.get("rating"), float),
+        "review_count": _xc_number(lead.get("review_count"), int),
+        "lead_score": _xc_number(lead.get("lead_score"), int),
+        "pipeline_status": str(lead.get("pipeline_status") or "new"),
+        "job_id": job_id,
+        "job": job,
+        "owner": _xc_owner_summary(lead),
+        "matched_on": list(signals),
+        "match_score": int(score),
+        "confidence": _xc_confidence(int(score)),
+        "evidence": list(evidence),
+    }
+
+
+def _xc_build_profile(lead):
+    if not isinstance(lead, dict):
+        return None
+    lead_id = str(lead.get("id") or "").strip()
+    if not lead_id:
+        return None
+    owner_info = lead.get("owner_info") if isinstance(lead.get("owner_info"), dict) else {}
+
+    emails = set()
+    for value in (lead.get("email"), owner_info.get("website_email")):
+        norm = _xc_norm_email(value)
+        if norm:
+            emails.add(norm)
+    owner_emails = set()
+    for value in (
+        owner_info.get("personal_email"),
+        owner_info.get("email"),
+        lead.get("owner_email"),
+    ):
+        norm = _xc_norm_email(value)
+        if norm:
+            owner_emails.add(norm)
+
+    phones = []
+    for value in (lead.get("phone"),):
+        cleaned = _xc_clean(value, _XC_FIELD_LIMITS["phone"])
+        if cleaned:
+            phones.append(cleaned)
+    owner_phones = []
+    for value in (
+        owner_info.get("personal_phone"),
+        owner_info.get("phone"),
+        lead.get("owner_phone"),
+    ):
+        cleaned = _xc_clean(value, _XC_FIELD_LIMITS["phone"])
+        if cleaned:
+            owner_phones.append(cleaned)
+    phone_norms = {norm for norm in (_xc_norm_phone(value) for value in phones) if norm}
+    owner_phone_norms = {
+        norm for norm in (_xc_norm_phone(value) for value in owner_phones) if norm
+    }
+
+    owner_entries = []
+    seen_owner_keys = set()
+
+    def add_owner(name, title="", email="", phone="", score=0, label="", origin=""):
+        raw_name = _xc_clean(name, _XC_FIELD_LIMITS["owner_name"])
+        keys = _xc_owner_keys(raw_name)
+        if not keys or (keys & seen_owner_keys):
+            return
+        seen_owner_keys.update(keys)
+        owner_entries.append(
+            {
+                "name": raw_name,
+                "title": _xc_clean(title, 200),
+                "email": _xc_clean(email, 320),
+                "phone": _xc_clean(phone, 60),
+                "keys": keys,
+                "score": int(score),
+                "label": label,
+                "origin": _xc_clean(origin, 80),
+            }
+        )
+
+    add_owner(
+        owner_info.get("owner_name"),
+        owner_info.get("owner_title"),
+        owner_info.get("personal_email") or owner_info.get("email"),
+        owner_info.get("personal_phone") or owner_info.get("phone"),
+        _owner_confidence_score(owner_info) if owner_info else 0,
+        owner_info.get("confidence") or "",
+        owner_info.get("origin") or "",
+    )
+    others = owner_info.get("other_owners")
+    if isinstance(others, list):
+        for other in others:
+            if isinstance(other, dict):
+                add_owner(
+                    other.get("name") or other.get("owner_name"),
+                    other.get("title"),
+                    other.get("email") or other.get("personal_email"),
+                    other.get("phone") or other.get("personal_phone"),
+                    _owner_confidence_score(other),
+                    other.get("confidence") or "",
+                    other.get("origin") or "",
+                )
+    add_owner(
+        lead.get("owner_name"),
+        lead.get("owner_title"),
+        lead.get("owner_email"),
+        lead.get("owner_phone"),
+    )
+
+    owner_keys = set()
+    for entry in owner_entries:
+        owner_keys.update(entry["keys"])
+
+    return {
+        "lead_id": lead_id,
+        "emails": emails,
+        "owner_emails": owner_emails,
+        "phones": phones,
+        "owner_phones": owner_phones,
+        "phone_norms": phone_norms,
+        "owner_phone_norms": owner_phone_norms,
+        "domain": _xc_norm_domain(lead.get("website")),
+        "name_norm": _xc_norm_name(lead.get("name")),
+        "address_norm": _xc_norm_address(lead.get("address")),
+        "owner_entries": owner_entries,
+        "owner_keys": owner_keys,
+    }
+
+
+def _xc_build_indexes(profiles):
+    indexes = {
+        "email": {},
+        "owner_email": {},
+        "phone_full": {},
+        "phone7": {},
+        "owner_phone_full": {},
+        "owner_phone7": {},
+        "domain": {},
+        "name_first": {},
+        "address_first": {},
+        "owner_key": {},
+        "owner_token": {},
+    }
+
+    def add(bucket, key, lead_id):
+        if not key:
+            return
+        indexes[bucket].setdefault(key, set()).add(lead_id)
+
+    for lead_id, profile in profiles.items():
+        for email in profile["emails"]:
+            add("email", email, lead_id)
+        for email in profile["owner_emails"]:
+            add("owner_email", email, lead_id)
+        for norm in profile["phone_norms"]:
+            add("phone_full", norm, lead_id)
+            if len(norm) >= 7:
+                add("phone7", norm[-7:], lead_id)
+        for norm in profile["owner_phone_norms"]:
+            add("owner_phone_full", norm, lead_id)
+            if len(norm) >= 7:
+                add("owner_phone7", norm[-7:], lead_id)
+        if profile["domain"]:
+            add("domain", profile["domain"], lead_id)
+        if profile["name_norm"]:
+            add("name_first", profile["name_norm"].split()[0], lead_id)
+        if profile["address_norm"]:
+            add("address_first", profile["address_norm"].split()[0], lead_id)
+        for key in profile["owner_keys"]:
+            add("owner_key", key, lead_id)
+        for entry in profile["owner_entries"]:
+            for token in _xc_norm_person(entry["name"]).split():
+                add("owner_token", token, lead_id)
+    return indexes
+
+
+def _xc_candidate_ids(fields, indexes):
+    candidates = set()
+
+    def gather(bucket, key):
+        if key:
+            candidates.update(indexes[bucket].get(key, ()))
+
+    in_email = _xc_norm_email(fields.get("email"))
+    in_owner_email = _xc_norm_email(fields.get("owner_email"))
+    for email in (in_email, in_owner_email):
+        gather("email", email)
+        gather("owner_email", email)
+    for raw_phone in (fields.get("phone"), fields.get("owner_phone")):
+        norm = _xc_norm_phone(raw_phone)
+        if norm:
+            gather("phone_full", norm)
+            gather("owner_phone_full", norm)
+            if len(norm) >= 7:
+                gather("phone7", norm[-7:])
+                gather("owner_phone7", norm[-7:])
+    gather("domain", _xc_norm_domain(fields.get("website")))
+    in_name = _xc_norm_name(fields.get("name"))
+    if in_name:
+        tokens = in_name.split()
+        gather("name_first", tokens[0])
+        for key in _xc_owner_keys(fields.get("name")):
+            gather("owner_key", key)
+        for token in tokens:
+            gather("owner_token", token)
+    in_owner = fields.get("owner_name")
+    in_owner_norm = _xc_norm_person(in_owner)
+    if in_owner_norm:
+        for key in _xc_owner_keys(in_owner):
+            gather("owner_key", key)
+        for token in in_owner_norm.split():
+            gather("owner_token", token)
+    in_address = _xc_norm_address(fields.get("address"))
+    if in_address:
+        gather("address_first", in_address.split()[0])
+    return candidates
+
+
+def _xc_match_profile(fields, profile):
+    found = {}
+
+    def add(code, weight, evidence):
+        if code not in found or weight > found[code][0]:
+            found[code] = (weight, evidence)
+
+    in_email = _xc_norm_email(fields.get("email"))
+    in_owner_email = _xc_norm_email(fields.get("owner_email"))
+    in_name_raw = _xc_clean(fields.get("name"), _XC_FIELD_LIMITS["name"])
+    in_name = _xc_norm_name(in_name_raw)
+    in_address_raw = _xc_clean(fields.get("address"), _XC_FIELD_LIMITS["address"])
+    in_address = _xc_norm_address(in_address_raw)
+    in_owner_raw = _xc_clean(fields.get("owner_name"), _XC_FIELD_LIMITS["owner_name"])
+    in_owner_keys = _xc_owner_keys(in_owner_raw)
+
+    if in_email:
+        if in_email in profile["emails"]:
+            add("email", 100, f"Email {in_email} matches lead email")
+        if in_email in profile["owner_emails"]:
+            add("owner_email", 90, f"Email {in_email} matches lead owner email")
+    if in_owner_email:
+        if in_owner_email in profile["emails"]:
+            add("email", 90, f"Owner email {in_owner_email} matches lead email")
+        if in_owner_email in profile["owner_emails"]:
+            add("owner_email", 90, f"Owner email {in_owner_email} matches lead owner email")
+
+    if fields.get("phone"):
+        for raw in profile["phones"]:
+            score = _xc_phone_score(fields.get("phone"), raw, 100, 85)
+            if score:
+                add("phone", score, f"Phone {_xc_norm_phone(fields.get('phone'))} matches lead phone {_xc_norm_phone(raw)}")
+        for raw in profile["owner_phones"]:
+            score = _xc_phone_score(fields.get("phone"), raw, 90, 80)
+            if score:
+                add("owner_phone", score, f"Phone {_xc_norm_phone(fields.get('phone'))} matches lead owner phone {_xc_norm_phone(raw)}")
+    if fields.get("owner_phone"):
+        for raw in profile["phones"]:
+            score = _xc_phone_score(fields.get("owner_phone"), raw, 90, 85)
+            if score:
+                add("phone", score, f"Owner phone {_xc_norm_phone(fields.get('owner_phone'))} matches lead phone {_xc_norm_phone(raw)}")
+        for raw in profile["owner_phones"]:
+            score = _xc_phone_score(fields.get("owner_phone"), raw, 100, 85)
+            if score:
+                add("owner_phone", score, f"Owner phone {_xc_norm_phone(fields.get('owner_phone'))} matches lead owner phone {_xc_norm_phone(raw)}")
+
+    in_domain = _xc_norm_domain(fields.get("website"))
+    if in_domain and profile["domain"] and in_domain == profile["domain"]:
+        add("website", 90, f"Website {in_domain} matches lead website {profile['domain']}")
+
+    exact_name = bool(in_name and profile["name_norm"] and in_name == profile["name_norm"])
+    fuzzy_name = False
+    if in_name and profile["name_norm"] and not exact_name:
+        if (
+            len(in_name) >= 6
+            and len(profile["name_norm"]) >= 6
+            and in_name.split()[0] == profile["name_norm"].split()[0]
+        ):
+            ratio = difflib.SequenceMatcher(None, in_name, profile["name_norm"]).ratio()
+            fuzzy_name = ratio >= 0.9
+    address_match = bool(
+        in_address and profile["address_norm"] and _xc_address_matches(in_address, profile["address_norm"])
+    )
+    if exact_name and address_match:
+        add(
+            "name+address",
+            90,
+            f"Business name '{in_name_raw}' and address '{in_address_raw}' match lead",
+        )
+    if fuzzy_name and address_match:
+        add(
+            "name_fuzzy+address",
+            85,
+            f"Business name '{in_name_raw}' closely matches lead name and address matches",
+        )
+    if exact_name:
+        add("name", 55, f"Business name '{in_name_raw}' matches lead name")
+    if fuzzy_name:
+        add("name_fuzzy", 50, f"Business name '{in_name_raw}' closely matches lead name")
+
+    if in_owner_raw:
+        for entry in profile["owner_entries"]:
+            if in_owner_keys & entry["keys"]:
+                add(
+                    "owner_name",
+                    80,
+                    f"Owner name '{in_owner_raw}' matches lead owner '{entry['name']}'",
+                )
+            elif _xc_person_fuzzy(in_owner_raw, entry["name"]):
+                add(
+                    "owner_name_fuzzy",
+                    55,
+                    f"Owner name '{in_owner_raw}' closely matches lead owner '{entry['name']}'",
+                )
+    if in_name_raw and not exact_name and not fuzzy_name:
+        name_keys = _xc_owner_keys(in_name_raw)
+        for entry in profile["owner_entries"]:
+            if name_keys & entry["keys"]:
+                add(
+                    "owner_name",
+                    80,
+                    f"Business name '{in_name_raw}' matches lead owner '{entry['name']}'",
+                )
+            elif _xc_person_fuzzy(in_name_raw, entry["name"]):
+                add(
+                    "owner_name_fuzzy",
+                    50,
+                    f"Business name '{in_name_raw}' closely matches lead owner '{entry['name']}'",
+                )
+
+    if in_address and not in_name_raw and address_match:
+        add("address", 50, f"Address '{in_address_raw}' matches lead address")
+
+    total = min(100, sum(weight for weight, _ in found.values()))
+    if total < 50:
+        return 0, [], []
+    ordered_codes = [code for code in _XC_SIGNAL_ORDER if code in found]
+    return total, ordered_codes, [found[code][1] for code in ordered_codes]
+
+
+def _xc_cluster_owners(lead_ids, lead_docs, profiles, jobs_map):
+    groups = {}
+    for lead_id in lead_ids:
+        lead = lead_docs[lead_id]
+        owner_info = lead.get("owner_info") if isinstance(lead.get("owner_info"), dict) else {}
+        status = _owner_review_status(lead)
+        job, job_id = _xc_job_summary(lead, jobs_map)
+        candidates = []
+        main_name = _xc_clean(owner_info.get("owner_name") or lead.get("owner_name"), 200)
+        main_title = _xc_clean(owner_info.get("owner_title") or lead.get("owner_title"), 200)
+        main_email = _xc_clean(
+            owner_info.get("personal_email") or owner_info.get("email") or lead.get("owner_email"),
+            320,
+        )
+        main_phone = _xc_clean(
+            owner_info.get("personal_phone") or owner_info.get("phone") or lead.get("owner_phone"),
+            60,
+        )
+        main_score = _owner_confidence_score(owner_info) if owner_info else 0
+        if main_name or main_email or main_phone:
+            candidates.append(
+                {
+                    "name": main_name,
+                    "title": main_title,
+                    "email": main_email,
+                    "phone": main_phone,
+                    "score": main_score,
+                    "label": str(owner_info.get("confidence") or "").strip().lower(),
+                    "origin": _xc_clean(owner_info.get("origin"), 80),
+                }
+            )
+        others = owner_info.get("other_owners")
+        if isinstance(others, list):
+            for other in others:
+                if not isinstance(other, dict):
+                    continue
+                other_name = _xc_clean(other.get("name") or other.get("owner_name"), 200)
+                other_email = _xc_clean(
+                    other.get("email") or other.get("personal_email"), 320
+                )
+                other_phone = _xc_clean(
+                    other.get("phone") or other.get("personal_phone"), 60
+                )
+                if not (other_name or other_email or other_phone):
+                    continue
+                candidates.append(
+                    {
+                        "name": other_name,
+                        "title": _xc_clean(other.get("title"), 200),
+                        "email": other_email,
+                        "phone": other_phone,
+                        "score": _owner_confidence_score(other),
+                        "label": str(other.get("confidence") or "").strip().lower(),
+                        "origin": _xc_clean(other.get("origin"), 80),
+                    }
+                )
+
+        per_lead = {}
+        for candidate in candidates:
+            norm_name = _xc_norm_person(candidate["name"])
+            if norm_name:
+                key = "name:" + " ".join(sorted(norm_name.split()))
+            elif _xc_norm_email(candidate["email"]):
+                key = "email:" + _xc_norm_email(candidate["email"])
+            elif _xc_norm_phone(candidate["phone"]):
+                key = "phone:" + _xc_norm_phone(candidate["phone"])
+            else:
+                continue
+            existing = per_lead.get(key)
+            if existing is None:
+                per_lead[key] = dict(candidate)
+                continue
+            for field in ("name", "title", "email", "phone", "origin"):
+                if not existing[field] and candidate[field]:
+                    existing[field] = candidate[field]
+            if candidate["score"] > existing["score"]:
+                existing["score"] = candidate["score"]
+                existing["label"] = candidate["label"]
+
+        for key, candidate in per_lead.items():
+            record = groups.get(key)
+            if record is None:
+                record = {
+                    "owner_name": "",
+                    "owner_title": "",
+                    "owner_email": "",
+                    "owner_phone": "",
+                    "lead_ids": set(),
+                    "jobs": {},
+                    "confidence_score": 0,
+                    "confidence": "",
+                    "review_statuses": set(),
+                    "overridden": False,
+                }
+                groups[key] = record
+            for field in ("owner_name", "owner_title", "owner_email", "owner_phone"):
+                source_field = field.replace("owner_", "")
+                if not record[field] and candidate[source_field]:
+                    record[field] = candidate[source_field]
+            record["lead_ids"].add(lead_id)
+            if job_id and job:
+                record["jobs"][job_id] = job
+            if candidate["score"] > record["confidence_score"]:
+                record["confidence_score"] = candidate["score"]
+                label = candidate["label"]
+                if label not in ("high", "medium", "low"):
+                    label = _confidence_for_score(candidate["score"]) if candidate["score"] else ""
+                record["confidence"] = label
+            record["review_statuses"].add(status)
+            if status == "overridden" or candidate["origin"] == "manual_override":
+                record["overridden"] = True
+
+    owners = []
+    for record in groups.values():
+        jobs = sorted(
+            record["jobs"].values(),
+            key=lambda job: (
+                str(job.get("category") or "").casefold(),
+                str(job.get("location") or "").casefold(),
+                str(job.get("id") or ""),
+            ),
+        )
+        owners.append(
+            {
+                "owner_name": record["owner_name"],
+                "owner_title": record["owner_title"],
+                "owner_email": record["owner_email"],
+                "owner_phone": record["owner_phone"],
+                "lead_ids": sorted(record["lead_ids"]),
+                "lead_count": len(record["lead_ids"]),
+                "jobs": jobs,
+                "confidence": record["confidence"],
+                "confidence_score": int(record["confidence_score"]),
+                "review_statuses": sorted(record["review_statuses"]),
+                "overridden": bool(record["overridden"]),
+            }
+        )
+    owners.sort(
+        key=lambda owner: (
+            -owner["lead_count"],
+            owner["owner_name"].casefold(),
+            owner["owner_email"].casefold(),
+        )
+    )
+    return owners
+
+
+def _xc_cluster_label(lead_summaries, input_indexes, inputs):
+    counts = {}
+    for summary in lead_summaries:
+        name = (summary.get("name") or "").strip()
+        if not name:
+            continue
+        entry = counts.get(name)
+        if entry is None:
+            counts[name] = {
+                "name": name,
+                "count": 1,
+                "score": summary.get("match_score") or 0,
+                "lead_id": summary.get("lead_id") or "",
+            }
+        else:
+            entry["count"] += 1
+            score = summary.get("match_score") or 0
+            lead_id = summary.get("lead_id") or ""
+            if score > entry["score"] or (score == entry["score"] and lead_id < entry["lead_id"]):
+                entry["score"] = score
+                entry["lead_id"] = lead_id
+    if counts:
+        ranked = sorted(
+            counts.values(), key=lambda entry: (-entry["count"], -entry["score"], entry["lead_id"])
+        )
+        return ranked[0]["name"]
+    for index in input_indexes:
+        fields = inputs[index]["fields"]
+        for key in ("name", "email", "phone", "address", "owner_name"):
+            if fields.get(key):
+                return fields[key]
+    return "Lead cluster"
+
+
+class CrossCheckRow(BaseModel):
+    name: Optional[str] = ""
+    address: Optional[str] = ""
+    phone: Optional[str] = ""
+    email: Optional[str] = ""
+    website: Optional[str] = ""
+    owner_name: Optional[str] = ""
+    owner_phone: Optional[str] = ""
+    owner_email: Optional[str] = ""
+
+    @field_validator(*_XC_FIELD_ORDER, mode="before")
+    @classmethod
+    def _clean_row_field(cls, value, info):
+        return _xc_clean(value, _XC_FIELD_LIMITS.get(info.field_name, 300))
+
+
+class CrossCheckRequest(BaseModel):
+    text: Optional[str] = ""
+    rows: Optional[list[CrossCheckRow]] = None
+    job_id: Optional[str] = ""
+    all_jobs: bool = False
+    max_results: int = 50
+
+
+@api_router.post("/lookup/cross-check")
+async def cross_check_lookup(body: CrossCheckRequest):
+    """Cross-check pasted or structured leads against stored leads and jobs."""
+    raw_text = body.text or ""
+    if len(raw_text) > 50000:
+        raise HTTPException(status_code=400, detail="text must be 50,000 characters or fewer")
+    if body.max_results < 1 or body.max_results > 200:
+        raise HTTPException(
+            status_code=400, detail="max_results must be between 1 and 200"
+        )
+
+    normalized_text = (
+        raw_text.replace("\ufeff", "").replace("\r\n", "\n").replace("\r", "\n")
+    )
+    text_lines = [line.strip() for line in normalized_text.split("\n") if line.strip()]
+    row_models = body.rows or []
+    if len(row_models) > 500 or len(text_lines) > 500:
+        raise HTTPException(
+            status_code=400, detail="At most 500 rows can be cross-checked at a time"
+        )
+    has_text = bool(normalized_text.strip())
+    if not has_text and not row_models:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide a pasted list of leads or structured rows to cross-check",
+        )
+
+    text_inputs = _xc_parse_text(normalized_text) if has_text else []
+    row_inputs = _xc_rows_to_inputs(row_models)
+    inputs = text_inputs + row_inputs
+    if len(inputs) > 500:
+        raise HTTPException(
+            status_code=400, detail="At most 500 rows can be cross-checked at a time"
+        )
+    if not inputs:
+        if has_text:
+            raise HTTPException(
+                status_code=400, detail="No valid lead rows were found in the pasted text"
+            )
+        raise HTTPException(
+            status_code=400,
+            detail="Provide a pasted list of leads or structured rows to cross-check",
+        )
+
+    scoped_job_id = None
+    job_summary = None
+    if body.job_id and not body.all_jobs:
+        scrape_jobs = getattr(db, "scrape_jobs", None)
+        job_doc = None
+        if scrape_jobs is not None:
+            job_doc = await scrape_jobs.find_one({"id": body.job_id}, {"_id": 0})
+        if not job_doc:
+            raise HTTPException(status_code=404, detail="Job not found")
+        scoped_job_id = body.job_id
+        job_summary = {
+            "id": job_doc.get("id"),
+            "category": job_doc.get("category") or "",
+            "location": job_doc.get("location") or "",
+        }
+    all_jobs = scoped_job_id is None
+
+    leads_collection = getattr(db, "leads", None)
+    leads = []
+    if leads_collection is not None:
+        query = {} if all_jobs else {"job_id": scoped_job_id}
+        leads = await leads_collection.find(query, {"_id": 0}).to_list(None)
+    scanned_leads = len(leads)
+    try:
+        jobs_map = await _job_lookup_map()
+    except Exception:
+        jobs_map = {}
+
+    profiles = {}
+    lead_docs = {}
+    for lead in leads:
+        profile = _xc_build_profile(lead)
+        if profile is None or profile["lead_id"] in profiles:
+            continue
+        profiles[profile["lead_id"]] = profile
+        lead_docs[profile["lead_id"]] = lead
+    indexes = _xc_build_indexes(profiles)
+
+    input_details = []
+    inputs_out = []
+    matched_lead_ids = set()
+    for index, entry in enumerate(inputs):
+        candidates = _xc_candidate_ids(entry["fields"], indexes)
+        scored = []
+        for lead_id in candidates:
+            profile = profiles.get(lead_id)
+            if profile is None:
+                continue
+            score, signals, evidence = _xc_match_profile(entry["fields"], profile)
+            if score >= 50:
+                scored.append((score, lead_id, signals, evidence))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        match_count = len(scored)
+        capped = scored[: body.max_results]
+        matched_lead_ids.update(item[1] for item in capped)
+        input_details.append({item[1]: item for item in capped})
+        matches = []
+        for score, lead_id, signals, evidence in capped:
+            lead = lead_docs[lead_id]
+            matches.append(_xc_lead_summary(lead, jobs_map, score, signals, evidence))
+        inputs_out.append(
+            {
+                "input_index": index,
+                "source": entry["source"],
+                "raw": entry["raw"],
+                "fields": dict(entry["fields"]),
+                "matched": bool(matches),
+                "match_count": match_count,
+                "matches_truncated": match_count > len(capped),
+                "matches": matches,
+                "cluster_ids": [],
+            }
+        )
+
+    parent = {}
+
+    def find(node):
+        parent.setdefault(node, node)
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def union(a, b):
+        root_a, root_b = find(a), find(b)
+        if root_a != root_b:
+            parent[root_b] = root_a
+
+    for index, detail in enumerate(input_details):
+        for lead_id in detail:
+            union(f"in:{index}", f"lead:{lead_id}")
+
+    shared_keys = {}
+    for lead_id in sorted(matched_lead_ids):
+        profile = profiles[lead_id]
+        keys = set()
+        for email in profile["emails"]:
+            keys.add("email:" + email)
+        for email in profile["owner_emails"]:
+            keys.add("owner_email:" + email)
+        for norm in profile["phone_norms"]:
+            keys.add("phone:" + norm)
+        for norm in profile["owner_phone_norms"]:
+            keys.add("owner_phone:" + norm)
+        if profile["domain"]:
+            keys.add("domain:" + profile["domain"])
+        if profile["name_norm"] and profile["address_norm"]:
+            keys.add("name_address:" + profile["name_norm"] + "|" + profile["address_norm"])
+        for owner_key in profile["owner_keys"]:
+            keys.add("owner_name:" + owner_key)
+        for key in keys:
+            if key in shared_keys:
+                union(shared_keys[key], f"lead:{lead_id}")
+            else:
+                shared_keys[key] = f"lead:{lead_id}"
+
+    components = {}
+    for lead_id in sorted(matched_lead_ids):
+        root = find(f"lead:{lead_id}")
+        components.setdefault(root, {"lead_ids": [], "input_indexes": []})["lead_ids"].append(
+            lead_id
+        )
+    for index, detail in enumerate(input_details):
+        if not detail:
+            continue
+        root = find(f"in:{index}")
+        if root in components:
+            components[root]["input_indexes"].append(index)
+
+    clusters = []
+    for root in components:
+        component = components[root]
+        cluster_lead_ids = sorted(component["lead_ids"])
+        cluster_input_indexes = sorted(component["input_indexes"])
+        aggregate = {}
+        for index in cluster_input_indexes:
+            for lead_id, (score, _lead_id, signals, evidence) in input_details[index].items():
+                if lead_id not in cluster_lead_ids:
+                    continue
+                record = aggregate.setdefault(lead_id, {"score": -1, "signals": {}})
+                if score > record["score"]:
+                    record["score"] = score
+                for code, text in zip(signals, evidence):
+                    if code not in record["signals"]:
+                        record["signals"][code] = text
+        lead_summaries = []
+        for lead_id in cluster_lead_ids:
+            record = aggregate.get(lead_id) or {"score": 0, "signals": {}}
+            ordered_codes = [code for code in _XC_SIGNAL_ORDER if code in record["signals"]]
+            evidence = [record["signals"][code] for code in ordered_codes]
+            lead_summaries.append(
+                _xc_lead_summary(
+                    lead_docs[lead_id], jobs_map, record["score"], ordered_codes, evidence
+                )
+            )
+        match_score_max = max(
+            (summary["match_score"] for summary in lead_summaries), default=0
+        )
+        signal_codes = {
+            code for summary in lead_summaries for code in summary.get("matched_on", [])
+        }
+        jobs_by_id = {}
+        for summary in lead_summaries:
+            job = summary.get("job")
+            if job and job.get("id"):
+                jobs_by_id[job["id"]] = job
+        jobs_out = sorted(
+            jobs_by_id.values(),
+            key=lambda job: (
+                str(job.get("category") or "").casefold(),
+                str(job.get("location") or "").casefold(),
+                str(job.get("id") or ""),
+            ),
+        )
+        job_ids = {summary["job_id"] for summary in lead_summaries if summary.get("job_id")}
+        shared = {
+            "emails": set(),
+            "phones": set(),
+            "domains": set(),
+            "addresses": set(),
+            "owner_names": set(),
+            "owner_emails": set(),
+            "owner_phones": set(),
+        }
+        for lead_id in cluster_lead_ids:
+            profile = profiles[lead_id]
+            shared["emails"].update(profile["emails"])
+            shared["owner_emails"].update(profile["owner_emails"])
+            shared["phones"].update(profile["phone_norms"])
+            shared["owner_phones"].update(profile["owner_phone_norms"])
+            if profile["domain"]:
+                shared["domains"].add(profile["domain"])
+            address = _xc_clean(lead_docs[lead_id].get("address"), 300)
+            if address:
+                shared["addresses"].add(address)
+            for entry in profile["owner_entries"]:
+                if entry["name"]:
+                    shared["owner_names"].add(entry["name"])
+        shared_out = {key: sorted(value) for key, value in shared.items()}
+        label = _xc_cluster_label(lead_summaries, cluster_input_indexes, inputs)
+        clusters.append(
+            {
+                "cluster_id": "",
+                "label": label,
+                "confidence": _xc_confidence(match_score_max),
+                "match_score_max": match_score_max,
+                "cross_job": len(job_ids) > 1,
+                "signals": [code for code in _XC_SIGNAL_ORDER if code in signal_codes],
+                "input_indexes": cluster_input_indexes,
+                "input_count": len(cluster_input_indexes),
+                "lead_count": len(cluster_lead_ids),
+                "lead_ids": cluster_lead_ids,
+                "jobs": jobs_out,
+                "leads": lead_summaries,
+                "owners": _xc_cluster_owners(cluster_lead_ids, lead_docs, profiles, jobs_map),
+                "shared": shared_out,
+                "_label_sort": label.casefold(),
+                "_first_lead_id": cluster_lead_ids[0],
+            }
+        )
+    clusters.sort(
+        key=lambda cluster: (
+            -cluster["lead_count"],
+            -cluster["input_count"],
+            cluster["_label_sort"],
+            cluster["_first_lead_id"],
+        )
+    )
+    for position, cluster in enumerate(clusters, start=1):
+        cluster_id = f"cluster-{position}"
+        cluster["cluster_id"] = cluster_id
+        cluster.pop("_label_sort", None)
+        cluster.pop("_first_lead_id", None)
+        for index in cluster["input_indexes"]:
+            inputs_out[index]["cluster_ids"].append(cluster_id)
+
+    unmatched = [
+        {
+            "input_index": item["input_index"],
+            "source": item["source"],
+            "raw": item["raw"],
+            "fields": dict(item["fields"]),
+        }
+        for item in inputs_out
+        if not item["matched"]
+    ]
+    matched_inputs = sum(1 for item in inputs_out if item["matched"])
+    summary = {
+        "inputs": len(inputs_out),
+        "matched_inputs": matched_inputs,
+        "unmatched_inputs": len(inputs_out) - matched_inputs,
+        "matched_leads": len(matched_lead_ids),
+        "clusters": len(clusters),
+        "cross_job_clusters": sum(1 for cluster in clusters if cluster["cross_job"]),
+        "scanned_leads": scanned_leads,
+        "truncated_inputs": sum(1 for item in inputs_out if item["matches_truncated"]),
+    }
+
+    response = {
+        "generated_at": _now_iso(),
+        "scope": {
+            "all_jobs": all_jobs,
+            "job_id": scoped_job_id,
+            "job": job_summary,
+            "scanned_leads": scanned_leads,
+        },
+        "summary": summary,
+        "inputs": inputs_out,
+        "clusters": clusters,
+        "unmatched": unmatched,
+    }
+
+    await record_audit_event(
+        "lookup.cross_checked",
+        (
+            f"Cross-checked {summary['inputs']} input(s) against {scanned_leads} lead(s): "
+            f"{summary['matched_inputs']} matched input(s), {summary['matched_leads']} matched lead(s) "
+            f"in {summary['clusters']} cluster(s)"
+        ),
+        job_id=scoped_job_id,
+        entity_type="lookup",
+        details={
+            "inputs": summary["inputs"],
+            "matched_inputs": summary["matched_inputs"],
+            "unmatched_inputs": summary["unmatched_inputs"],
+            "matched_leads": summary["matched_leads"],
+            "clusters": summary["clusters"],
+            "cross_job_clusters": summary["cross_job_clusters"],
+            "truncated_inputs": summary["truncated_inputs"],
+            "scope": "all_jobs" if all_jobs else "job",
+            "scanned_leads": scanned_leads,
+            "max_results": body.max_results,
+        },
+    )
+    return response
+@api_router.post("/leads/export")
+async def export_leads(body: LeadExportRequest):
+    """Export selected or filtered leads as a formula-safe UTF-8 CSV."""
+    jobs_map = await _job_lookup_map()
+    selected = body.lead_ids is not None
+    scope = "all_jobs"
+
+    if selected:
+        requested_ids = list(body.lead_ids or [])
+        found = await db.leads.find(
+            {"id": {"$in": requested_ids}}, {"_id": 0}
+        ).to_list(None)
+        by_id = {lead["id"]: lead for lead in found if lead.get("id")}
+        leads = []
+        for lead_id in requested_ids:
+            lead = by_id.get(lead_id)
+            if not lead:
+                continue
+            if body.job_id and not body.all_jobs and lead.get("job_id") != body.job_id:
+                continue
+            leads.append(lead)
+        scope = "selected" if (body.all_jobs or not body.job_id) else "selected_job"
+    else:
+        if body.all_jobs or not body.job_id:
+            query = {}
+            scope = "all_jobs"
+        else:
+            query = {"job_id": body.job_id}
+            scope = "job"
+        candidates = await db.leads.find(query, {"_id": 0}).to_list(None)
+        leads = [
+            lead for lead in candidates
+            if _lead_matches_export_filters(lead, body)
+        ]
+        leads = _sort_export_leads(leads, body.sort_field, body.sort_dir)
+
+    if not leads:
+        raise HTTPException(status_code=404, detail="No leads found for export")
+
+    csv_text = _build_export_csv(leads, jobs_map)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    prefix = (body.filename_prefix or "").strip()
+    if not prefix or prefix == "leadhunter":
+        if selected:
+            prefix = f"leads-selected-{len(leads)}"
+        elif scope == "job":
+            job = jobs_map.get(body.job_id) or {}
+            if job:
+                prefix = f"{job.get('category') or 'leads'}_{job.get('location') or 'export'}"
+            else:
+                prefix = "leads-job"
+        else:
+            prefix = "leads-all-jobs"
+    raw_name, ascii_name = _sanitize_filename_part(f"{prefix}-{timestamp}", "leads")
+    disposition = _content_disposition(raw_name, ascii_name, ".csv")
+
+    await record_audit_event(
+        "leads.exported",
+        f"Exported {len(leads)} lead(s) as CSV",
+        job_id=body.job_id if scope in ("job", "selected_job") else None,
+        entity_type="export",
+        entity_id=ascii_name,
+        details={
+            "count": len(leads),
+            "scope": scope,
+            "selected_count": len(leads) if selected else None,
+            "all_jobs": bool(body.all_jobs),
+            "filters": {
+                "search": body.search or "",
+                "score_filter": body.score_filter,
+                "email_filter": body.email_filter,
+                "site_filter": body.site_filter,
+                "status_filter": body.status_filter,
+            },
+            "sort": {
+                "field": body.sort_field,
+                "dir": body.sort_dir,
+            },
+            "filename": f"{ascii_name}.csv",
+        },
+    )
+
+    return StreamingResponse(
+        io.BytesIO(csv_text.encode("utf-8")),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": disposition,
+            "X-Export-Count": str(len(leads)),
+        },
+    )
+
+
+@api_router.post("/scrape/jobs/{job_id}/cancel")
+async def cancel_scrape_job(job_id: str):
+    """Cancel a pending job immediately or request cooperative cancellation."""
+    job = await db.scrape_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    owner_running = job.get("owner_status") == "running"
+    active_task = job.get("active_task")
+    has_active_task = bool(active_task)
+    status = job.get("status")
+    if (
+        status in TERMINAL_JOB_STATUSES
+        and not owner_running
+        and not has_active_task
+    ):
+        raise HTTPException(status_code=409, detail="Job is not running")
+
+    now = _now_iso()
+    if status == "pending" and not has_active_task and not owner_running:
+        await db.scrape_jobs.update_one(
+            {"id": job_id},
+            {"$set": {
+                "status": "cancelled",
+                "cancelled_at": now,
+                "cancel_requested": False,
+                "cancel_requested_at": None,
+                "owner_cancel_requested": False,
+                "owner_cancel_requested_at": None,
+                "error_message": "Cancelled by user",
+                "failed_stage": None,
+                "error_log_id": None,
+                "progress": 0,
+            }},
+        )
+        await record_audit_event(
+            "job.cancelled",
+            f"Pending scrape job cancelled: {job.get('category', '')} in {job.get('location', '')}",
+            job_id=job_id,
+            entity_type="job",
+            entity_id=job_id,
+            details={
+                "mode": "pending",
+                "category": job.get("category"),
+                "location": job.get("location"),
+            },
+        )
+        return {
+            "status": "cancelled",
+            "job_id": job_id,
+            "cancel_requested": True,
+            "owner_cancel_requested": False,
+            "mode": "pending",
+        }
+
+    if owner_running:
+        mode = "owner"
+    elif has_active_task or status in DERIVED_TASK_STATUSES:
+        mode = "derived"
+    else:
+        mode = "scrape"
+    updates = {
+        "cancel_requested": True,
+        "cancel_requested_at": now,
+    }
+    if owner_running:
+        updates["owner_cancel_requested"] = True
+        updates["owner_cancel_requested_at"] = now
+    await db.scrape_jobs.update_one({"id": job_id}, {"$set": updates})
+    await record_audit_event(
+        "job.cancel_requested",
+        f"Cancellation requested for scrape job ({mode})",
+        job_id=job_id,
+        entity_type="job",
+        entity_id=job_id,
+        details={
+            "mode": mode,
+            "active_task": active_task,
+            "category": job.get("category"),
+            "location": job.get("location"),
+        },
+    )
+    return {
+        "status": "cancelling",
+        "job_id": job_id,
+        "cancel_requested": True,
+        "owner_cancel_requested": bool(owner_running or job.get("owner_cancel_requested")),
+        "mode": mode,
+    }
+
+
+@api_router.post("/scrape/jobs/{job_id}/retry")
+async def retry_scrape_job(job_id: str, background_tasks: BackgroundTasks):
+    """Start a fresh job with the same parameters after a failure or cancellation."""
+    original = await db.scrape_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not original:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if original.get("status") not in ("error", "cancelled"):
+        raise HTTPException(
+            status_code=409,
+            detail="Only failed or cancelled jobs can be retried",
+        )
+    if original.get("active_task") or original.get("owner_status") == "running":
+        raise HTTPException(status_code=409, detail="Job is still running")
+
+    new_job_id = str(uuid.uuid4())
+    now = _now_iso()
+    category = original.get("category", "")
+    location = original.get("location", "")
+    locations = list(original.get("locations") or [])
+    is_batch = bool(original.get("batch") or locations)
+    new_job = {
+        "id": new_job_id,
+        "category": category,
+        "location": location,
+        "status": "pending",
+        "created_at": now,
+        "total_leads": 0,
+        "emails_found": 0,
+        "progress": 0,
+        "error_message": None,
+        "cancel_requested": False,
+        "cancel_requested_at": None,
+        "owner_cancel_requested": False,
+        "owner_cancel_requested_at": None,
+        "retried_from_job_id": job_id,
+    }
+    if locations:
+        new_job["locations"] = locations
+    if is_batch:
+        new_job["batch"] = True
+    if original.get("schedule_id"):
+        new_job["schedule_id"] = original["schedule_id"]
+    await db.scrape_jobs.insert_one(new_job)
+    new_job.pop("_id", None)
+
+    if is_batch:
+        batch_locations = locations or [location]
+        background_tasks.add_task(
+            run_batch_scrape, new_job_id, category, batch_locations
+        )
+    elif GOOGLE_PLACES_KEY:
+        background_tasks.add_task(
+            run_scrape_job_places_api, new_job_id, category, location
+        )
+    else:
+        background_tasks.add_task(
+            run_scrape_job, new_job_id, category, location
+        )
+
+    await db.scrape_jobs.update_one(
+        {"id": job_id},
+        {"$set": {"retried_as_job_id": new_job_id, "last_retried_at": now}},
+    )
+    await record_audit_event(
+        "job.retried",
+        f"Retried job as a new scrape: {category} in {location}",
+        job_id=new_job_id,
+        entity_type="job",
+        entity_id=new_job_id,
+        details={
+            "original_job_id": job_id,
+            "new_job_id": new_job_id,
+            "category": category,
+            "location": location,
+            "batch": is_batch,
+        },
+    )
+    return new_job
+
+
+@api_router.post("/leads/{lead_id}/reviews/sync")
+async def sync_lead_reviews(lead_id: str):
+    """Fetch the latest reviews from the configured provider and rescore the lead."""
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    if _review_provider_mode() == "none":
+        raise HTTPException(
+            status_code=503, detail="Review provider is not configured"
+        )
+    try:
+        fetched = await fetch_lead_reviews_from_provider(lead)
+    except ReviewProviderError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    except Exception as exc:
+        await record_error(
+            "review_sync",
+            f"Review provider sync failed for lead {lead_id}: {exc}",
+            stage="reviews_sync",
+            error=exc,
+            job_id=lead.get("job_id"),
+            category=lead.get("category"),
+            context={"lead_id": lead_id},
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Review provider could not sync reviews. Check the Error Log for details.",
+        )
+
+    provider = fetched.get("provider") or _review_provider_name()
+    raw_reviews = fetched.get("reviews") or []
+    reviews_to_save = []
+    for item in raw_reviews:
+        if not isinstance(item, dict):
+            continue
+        reviews_to_save.append({
+            "rating": item.get("rating"),
+            "text": item.get("text") or "",
+            "author": item.get("author") or "",
+            "published_at": item.get("published_at") or "",
+            "source": item.get("source") or provider,
+        })
+    reviews_to_save = reviews_to_save[:50]
+    formatted = [
+        {"rating": item.get("rating"), "text": item.get("text") or ""}
+        for item in reviews_to_save
+    ]
+    insights = analyze_review_text(formatted)
+    synced_at = _now_iso()
+    fetched_count = fetched.get("review_count")
+    if isinstance(fetched_count, int) and not isinstance(fetched_count, bool):
+        review_count = max(0, fetched_count)
+    else:
+        review_count = len(reviews_to_save)
+    rating = fetched.get("rating")
+    if rating is None:
+        rating = lead.get("rating")
+    review_analysis = {
+        "status": "completed",
+        "total_reviews": review_count,
+        "negative_count": insights["negative_count"],
+        "pain_points": insights["pain_points"],
+        "service_opportunities": insights["service_opportunities"],
+        "reviews_analyzed": len(formatted),
+        "source": provider,
+        "synced_at": synced_at,
+    }
+    updates = {
+        "reviews": reviews_to_save,
+        "reviews_source": provider,
+        "reviews_synced_at": synced_at,
+        "reviews_synced_count": len(reviews_to_save),
+        "reviews_provider": provider,
+        "review_analysis": review_analysis,
+        "rating": rating,
+        "review_count": review_count,
+        "updated_at": synced_at,
+    }
+    new_score, new_reasons = score_with_review_analysis(
+        {**lead, **updates}, review_analysis
+    )
+    updates["lead_score"] = new_score
+    updates["score_reasons"] = new_reasons
+    await db.leads.update_one({"id": lead_id}, {"$set": updates})
+
+    await record_audit_event(
+        "reviews.synced",
+        f"Synced {len(reviews_to_save)} review(s) from {provider}",
+        job_id=lead.get("job_id"),
+        lead_id=lead_id,
+        entity_type="lead",
+        entity_id=lead_id,
+        details={
+            "provider": provider,
+            "reviews_synced": len(reviews_to_save),
+            "review_count": review_count,
+        },
+    )
+    return {
+        "status": "synced",
+        "provider": provider,
+        "reviews_synced": len(reviews_to_save),
+        "review_count": review_count,
+        "rating": rating,
+        "review_analysis": review_analysis,
+        "lead_score": new_score,
+        "score_reasons": new_reasons,
+        "synced_at": synced_at,
+    }
+
+
+@api_router.post("/leads/{lead_id}/opt-out")
+async def opt_out_lead(lead_id: str, body: LeadOptOutRequest):
+    """Suppress a lead's recipient email and stop all outreach to it."""
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    tracking = lead.get("email_tracking") or {}
+    recipient = str(lead.get("email") or tracking.get("recipient") or "").strip()
+    if not recipient or "@" not in recipient:
+        raise HTTPException(
+            status_code=400,
+            detail="This lead has no email address to opt out",
+        )
+
+    suppression_reason = "manual" if body.reason == "manual" else "unsubscribed"
+    lead_reason = "manual" if body.reason == "manual" else "unsubscribe"
+    note = body.note or None
+    suppression = await add_email_suppression(
+        recipient,
+        suppression_reason,
+        lead_id=lead_id,
+        job_id=lead.get("job_id"),
+        source="manual_opt_out",
+        details={"note": note} if note else None,
+    )
+    await mark_lead_opt_out(lead_id, lead_reason, note=note)
+    await record_audit_event(
+        "email.opted_out",
+        f"{_mask_email(recipient)} opted out of outreach emails ({suppression.get('reason') or suppression_reason})",
+        job_id=lead.get("job_id"),
+        lead_id=lead_id,
+        entity_type="lead",
+        entity_id=lead_id,
+        details={
+            "email_masked": _mask_email(recipient),
+            "reason": suppression.get("reason") or suppression_reason,
+            "requested_reason": body.reason,
+            "source": "manual_opt_out",
+            "note": note or "",
+            "already_suppressed": bool(suppression.get("already_suppressed")),
+        },
+    )
+    return {
+        "status": "opted_out",
+        "lead_id": lead_id,
+        "reason": suppression.get("reason") or suppression_reason,
+        "requested_reason": body.reason,
+        "email_opt_out": True,
+        "already_suppressed": bool(suppression.get("already_suppressed")),
+        "suppression": {
+            "reason": suppression.get("reason") or suppression_reason,
+            "created": bool(suppression.get("created")),
+            "already_suppressed": bool(suppression.get("already_suppressed")),
+            "email_masked": _mask_email(recipient),
+        },
+    }
+
+
+@api_router.get("/outreach/suppressions")
+async def list_outreach_suppressions(limit: int = 100):
+    """List address-level email suppressions without exposing raw addresses."""
+    if limit < 1 or limit > 500:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
+    suppressions = getattr(db, "email_suppressions", None)
+    if suppressions is None:
+        return {"items": [], "total": 0, "limit": limit}
+    total = await suppressions.count_documents({})
+    docs = await suppressions.find({}, {"_id": 0}).sort(
+        [("created_at", -1), ("id", -1)]
+    ).limit(limit).to_list(limit)
+    items = []
+    for doc in docs:
+        email_value = doc.get("email") or doc.get("email_lower") or ""
+        items.append({
+            "email_masked": _mask_email(email_value),
+            "reason": doc.get("reason") or "manual",
+            "last_reason": doc.get("last_reason") or doc.get("reason") or "manual",
+            "source": doc.get("source") or "",
+            "lead_id": doc.get("lead_id"),
+            "job_id": doc.get("job_id"),
+            "created_at": doc.get("created_at"),
+            "updated_at": doc.get("updated_at"),
+            "last_seen_at": doc.get("last_seen_at"),
+        })
+    return {"items": items, "total": total, "limit": limit}
+
+
+def _wants_html_response(request):
+    if request is None:
+        return False
+    try:
+        accept = str(request.headers.get("accept") or "").lower()
+    except Exception:
+        return False
+    return "text/html" in accept and "application/json" not in accept
+
+
+def _unsubscribe_html_page(title, body_html, status_code=200):
+    safe_title = html.escape(str(title or "Unsubscribe"))
+    page = (
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        f"<title>{safe_title}</title>"
+        "<style>body{margin:0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;"
+        "background:#f8fafc;color:#0f172a;line-height:1.6}"
+        ".card{max-width:520px;margin:48px auto;padding:32px;background:#fff;"
+        "border:1px solid #e2e8f0;border-radius:12px;box-shadow:0 4px 16px rgba(15,23,42,.06)}"
+        "h1{font-size:22px;margin:0 0 12px}p{color:#475569;margin:0 0 16px}"
+        "button{background:#0f172a;color:#fff;border:0;border-radius:8px;"
+        "padding:10px 18px;font-size:15px;cursor:pointer}"
+        ".muted{color:#64748b;font-size:13px}</style></head><body>"
+        f"<main class=\"card\"><h1>{safe_title}</h1>{body_html}</main></body></html>"
+    )
+    return HTMLResponse(content=page, status_code=status_code)
+
+
+def _unsubscribe_invalid_response(request, message="Invalid or expired unsubscribe link"):
+    if _wants_html_response(request):
+        return _unsubscribe_html_page(
+            "Invalid unsubscribe link",
+            f"<p>{html.escape(message)}</p>"
+            "<p class=\"muted\">The link may be incomplete or no longer valid. "
+            "If you continue to receive emails you no longer want, reply to one "
+            "of them and we will remove you.</p>",
+            status_code=404,
+        )
+    raise HTTPException(status_code=404, detail=message)
+
+
+def _public_unsubscribe_result(result):
+    """Return only safe fields from an unsubscribe result."""
+    if not result:
+        return None
+    already = bool(result.get("already_unsubscribed"))
+    return {
+        "valid": True,
+        "status": result.get("status") or "unsubscribed",
+        "unsubscribed": bool(result.get("unsubscribed", True)),
+        "already_unsubscribed": already,
+        "masked_email": result.get("masked_email", ""),
+        "lead_id": result.get("lead_id"),
+        "suppression_reason": result.get("suppression_reason") or "unsubscribed",
+    }
+
+
+def _unsubscribed_page(result):
+    masked = html.escape(str(result.get("masked_email") or "your address"))
+    already = bool(result.get("already_unsubscribed"))
+    heading = "You are already unsubscribed" if already else "You are unsubscribed"
+    return _unsubscribe_html_page(
+        heading,
+        f"<p><strong>{masked}</strong> will no longer receive marketing or "
+        "outreach emails from us.</p>"
+        "<p>The change is effective immediately. You can close this tab.</p>",
+    )
+
+
+@api_router.get("/unsubscribe/{token}")
+async def unsubscribe_landing(token: str, request: Request, confirm: str = ""):
+    """Render confirmation HTML or confirm unsubscription; also supports GET confirm."""
+    token_doc = await resolve_unsubscribe_token(token)
+    if not token_doc:
+        return _unsubscribe_invalid_response(request)
+
+    wants_html = _wants_html_response(request)
+    already = bool(token_doc.get("used_at"))
+    masked_email = _mask_email(token_doc.get("email") or "")
+    lead_id = token_doc.get("lead_id")
+    if confirm.strip().lower() in ("1", "true", "yes", "confirm", "y"):
+        result = await perform_unsubscribe(token_doc, source="link")
+        if not result:
+            return _unsubscribe_invalid_response(request)
+        public = _public_unsubscribe_result(result)
+        if wants_html:
+            return _unsubscribed_page(public)
+        return public
+
+    if already:
+        public = {
+            "valid": True,
+            "status": "unsubscribed",
+            "unsubscribed": True,
+            "already_unsubscribed": True,
+            "masked_email": masked_email,
+            "lead_id": lead_id,
+            "suppression_reason": "unsubscribed",
+        }
+        if wants_html:
+            return _unsubscribed_page(public)
+        return public
+
+    if wants_html:
+        safe_action = html.escape(
+            f"/api/unsubscribe/{quote(token, safe='')}", quote=True
+        )
+        body = (
+            f"<p>Confirm that <strong>{html.escape(masked_email)}</strong> should "
+            "stop receiving outreach emails from us.</p>"
+            f"<form method=\"post\" action=\"{safe_action}\">"
+            "<button type=\"submit\">Unsubscribe</button></form>"
+            "<p class=\"muted\" style=\"margin-top:16px\">You will not need to log in.</p>"
+        )
+        return _unsubscribe_html_page("Unsubscribe from emails", body)
+    return {
+        "valid": True,
+        "unsubscribed": False,
+        "already_unsubscribed": False,
+        "masked_email": masked_email,
+        "lead_id": lead_id,
+        "suppression_reason": None,
+        "message": "Confirm unsubscription to stop receiving outreach emails.",
+    }
+
+
+@api_router.post("/unsubscribe/{token}")
+async def unsubscribe_one_click(token: str, request: Request):
+    """One-click unsubscribe endpoint compatible with RFC 8058 POST requests."""
+    token_doc = await resolve_unsubscribe_token(token)
+    if not token_doc:
+        return _unsubscribe_invalid_response(request)
+    result = await perform_unsubscribe(token_doc, source="one_click")
+    if not result:
+        return _unsubscribe_invalid_response(request)
+    public = _public_unsubscribe_result(result)
+    if _wants_html_response(request):
+        return _unsubscribed_page(public)
+    return public
+
+
+@api_router.get("/audit")
+async def list_audit_events(
+    job_id: Optional[str] = None,
+    lead_id: Optional[str] = None,
+    entity_type: Optional[str] = None,
+    action: Optional[str] = None,
+    limit: int = 100,
+    skip: int = 0,
+):
+    """List audit events with optional filters, newest first."""
+    if limit < 1 or limit > 500:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
+    if skip < 0:
+        raise HTTPException(status_code=400, detail="skip must be 0 or greater")
+    events_collection = getattr(db, "audit_events", None)
+    if events_collection is None:
+        return {"events": [], "total": 0, "limit": limit, "skip": skip}
+    query = {}
+    if job_id and job_id.strip():
+        query["job_id"] = job_id.strip()
+    if lead_id and lead_id.strip():
+        query["lead_id"] = lead_id.strip()
+    if entity_type and entity_type.strip():
+        query["entity_type"] = entity_type.strip()
+    if action and action.strip():
+        query["action"] = action.strip()
+    total = await events_collection.count_documents(query)
+    events = await events_collection.find(query, {"_id": 0}).sort(
+        [("created_at", -1), ("id", -1)]
+    ).skip(skip).limit(limit).to_list(limit)
+    return {"events": events, "total": total, "limit": limit, "skip": skip}
+
+
+@api_router.get("/leads/{lead_id}/history")
+async def get_lead_history(lead_id: str, limit: int = 100):
+    """Return audit history for one lead, newest first."""
+    if limit < 1 or limit > 200:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 200")
+    lead = await db.leads.find_one(
+        {"id": lead_id}, {"_id": 0, "id": 1, "job_id": 1}
+    )
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    events_collection = getattr(db, "audit_events", None)
+    if events_collection is None:
+        return {"lead_id": lead_id, "events": [], "total": 0}
+    query = {"lead_id": lead_id}
+    total = await events_collection.count_documents(query)
+    events = await events_collection.find(query, {"_id": 0}).sort(
+        [("created_at", -1), ("id", -1)]
+    ).limit(limit).to_list(limit)
+    return {"lead_id": lead_id, "events": events, "total": total}
+
+
 app.include_router(api_router)
 
 CORS_ORIGINS = [
@@ -4663,6 +9501,8 @@ app.add_middleware(
     allow_origins=CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
+    # The CSV export UI reads these headers to show the server filename/count.
+    expose_headers=["Content-Disposition", "X-Export-Count"],
 )
 
 
@@ -4724,6 +9564,21 @@ async def start_scheduler():
         await db.leads.create_index("job_id")
     except Exception as e:
         logger.warning(f"Could not create lead indexes: {e}")
+    for collection_name, index_specs in (
+        ("audit_events", (("job_id", False), ("lead_id", False), ("created_at", False))),
+        ("email_suppressions", (("email_lower", True),)),
+        ("unsubscribe_tokens", (("token", True), ("lead_id", False))),
+    ):
+        collection = getattr(db, collection_name, None)
+        if collection is None:
+            continue
+        for field, unique in index_specs:
+            try:
+                await collection.create_index(field, unique=unique)
+            except Exception as e:
+                logger.warning(
+                    "Could not create index %s.%s: %s", collection_name, field, e
+                )
     asyncio.create_task(scheduler_loop())
     logger.info("Scheduler started")
 
