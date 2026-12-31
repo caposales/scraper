@@ -42,6 +42,13 @@ yarn-error.log*
 .pnpm-debug.log*
 dump.rdb
 
+# Playwright runtime artifacts (used as a fallback when the OS temp dir is unavailable)
+leadhunter-browser-temp/
+
+# LeadHunter runtime error log and Chromium diagnostics
+backend/logs/
+backend/debug.log
+
 # System files
 .DS_Store
 *.pem

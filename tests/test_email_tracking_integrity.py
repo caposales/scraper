@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from pathlib import Path
@@ -10,7 +11,7 @@ from pymongo.errors import PyMongoError
 MONGO_URL = os.environ.get("MONGO_URL", "mongodb://127.0.0.1:27017")
 TEST_DB = "leadhunter_test_email_tracking"
 
-# Tests intentionally exercise unsigned local webhooks and a mocked Resend API.
+# Webhook tests use a stubbed Svix verifier and a mocked Resend API.
 os.environ["MONGO_URL"] = MONGO_URL
 os.environ["DB_NAME"] = TEST_DB
 os.environ["GOOGLE_PLACES_KEY"] = ""
@@ -47,13 +48,32 @@ def client():
 @pytest.fixture(autouse=True)
 def clean_db():
     mongo = MongoClient(MONGO_URL)
-    db = mongo[TEST_DB]
+    # Other test modules share the imported server module and may determine
+    # which test database it uses, so seed into the database the app uses.
+    db = mongo[server.db.name]
     for collection in ("scrape_jobs", "leads", "email_tracking", "email_events"):
         db[collection].delete_many({})
     yield db
     for collection in ("scrape_jobs", "leads", "email_tracking", "email_events"):
         db[collection].delete_many({})
     mongo.close()
+
+
+@pytest.fixture(autouse=True)
+def webhook_secret(monkeypatch):
+    """Webhooks fail closed without a secret; tests supply a signed request."""
+    monkeypatch.setattr(server, "RESEND_WEBHOOK_SECRET", "whsec_test")
+
+    class _TestWebhook:
+        def __init__(self, secret):
+            self.secret = secret
+
+        def verify(self, raw_body, headers):
+            if headers.get("svix-signature") != "v1,test":
+                raise ValueError("bad test signature")
+            return json.loads(raw_body)
+
+    monkeypatch.setattr(server, "Webhook", _TestWebhook)
 
 
 def _seed_lead(db, **overrides):
@@ -92,7 +112,9 @@ def _seed_lead(db, **overrides):
 
 
 def _post_webhook(client, event_type, email_id="email-1", svix_id=None):
-    headers = {"svix-id": svix_id} if svix_id else {}
+    headers = {"svix-signature": "v1,test"}
+    if svix_id:
+        headers["svix-id"] = svix_id
     return client.post(
         "/api/webhooks/resend",
         json={"type": event_type, "data": {"email_id": email_id}},

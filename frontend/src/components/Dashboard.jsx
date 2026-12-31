@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import axios from "axios";
 import { toast } from "sonner";
 import { Input } from "@/components/ui/input";
@@ -20,10 +20,45 @@ import {
   Search, MapPin, Download, Mail, Trash2, Globe, Loader2, AlertCircle,
   Users, AtSign, Target, Menu, X, ChevronRight, MessageSquareWarning,
   BarChart3, Plus, Clock, CalendarClock, Pause, Play, Phone, Sparkles, UserSearch,
+  Bug, RefreshCw, ChevronDown, ChevronUp, CheckCircle2,
 } from "lucide-react";
 import LeadTable from "@/components/LeadTable";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
+const OWNER_HEARTBEAT_STALE_MS = 5 * 60 * 1000;
+
+const errorDetail = (err, fallback) => {
+  const detail = err?.response?.data?.detail;
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail) && detail.length) {
+    return detail.map((item) => item?.msg || JSON.stringify(item)).join("; ");
+  }
+  return fallback;
+};
+
+const filenameFromDisposition = (header) => {
+  if (!header) return "";
+  const utf8 = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
+  if (utf8?.[1]) {
+    try {
+      return decodeURIComponent(utf8[1].trim().replace(/^"|"$/g, ""));
+    } catch {
+      return utf8[1].trim();
+    }
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(header);
+  return plain?.[1]?.trim() || "";
+};
+
+const csvFallbackFilename = (job) => {
+  const raw = `${job?.category || "leads"}_${job?.location || "export"}`;
+  const clean = raw
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 120);
+  const base = clean || "leads_export";
+  return base.toLowerCase().endsWith(".csv") ? base : `${base}.csv`;
+};
 
 const QUICK_CATEGORIES = [
   "Dentists",
@@ -52,8 +87,16 @@ export default function Dashboard() {
     avg_lead_score: 0,
   });
   const [isLoading, setIsLoading] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    if (typeof window === "undefined") return true;
+    return window.innerWidth >= 1024;
+  });
   const [googlePlacesConfigured, setGooglePlacesConfigured] = useState(false);
+  const [jobsError, setJobsError] = useState(null);
+  const [statsError, setStatsError] = useState(null);
+  const [statsLoaded, setStatsLoaded] = useState(false);
+  const [schedulesError, setSchedulesError] = useState(null);
+  const [jobLoadError, setJobLoadError] = useState(null);
 
   // Schedules
   const [schedules, setSchedules] = useState([]);
@@ -64,20 +107,40 @@ export default function Dashboard() {
   const [batchMode, setBatchMode] = useState(false);
   const [locations, setLocations] = useState([""]);
 
+  // Error log
+  const [showErrorLog, setShowErrorLog] = useState(false);
+  const [errors, setErrors] = useState([]);
+  const [errorLogTotal, setErrorLogTotal] = useState(0);
+  const [errorLogFile, setErrorLogFile] = useState("");
+  const [errorLogLoading, setErrorLogLoading] = useState(false);
+  const [errorLogLoadError, setErrorLogLoadError] = useState(null);
+  const [expandedErrorId, setExpandedErrorId] = useState(null);
+
   // Global leads view (KPI click)
   const [globalView, setGlobalView] = useState(null); // "all" | "emails" | "phones" | null
   const [globalLeads, setGlobalLeads] = useState([]);
   const [globalTotal, setGlobalTotal] = useState(0);
   const [globalPage, setGlobalPage] = useState(1);
   const [globalLoading, setGlobalLoading] = useState(false);
+  const [globalError, setGlobalError] = useState(null); // { message, page } | null
   const [highlightLeadId, setHighlightLeadId] = useState(null);
+
+  const selectedJobIdRef = useRef(null);
+  const ownerSnapshotRef = useRef(null);
+  const highlightTimerRef = useRef(null);
+  const globalRequestRef = useRef(0);
+  const errorLogTriggerRef = useRef(null);
+  const scheduleTriggerRef = useRef(null);
+  const globalTriggerRef = useRef(null);
 
   const fetchJobs = useCallback(async () => {
     try {
       const res = await axios.get(`${API}/scrape/jobs`);
-      setJobs(res.data);
+      setJobs(Array.isArray(res.data) ? res.data : []);
+      setJobsError(null);
     } catch (e) {
       console.error("Failed to fetch jobs", e);
+      setJobsError(errorDetail(e, "Could not load jobs"));
     }
   }, []);
 
@@ -85,8 +148,38 @@ export default function Dashboard() {
     try {
       const res = await axios.get(`${API}/scrape/stats`);
       setStats(res.data);
+      setStatsLoaded(true);
+      setStatsError(null);
     } catch (e) {
       console.error("Failed to fetch stats", e);
+      setStatsError(errorDetail(e, "Could not load summary stats"));
+    }
+  }, []);
+
+  const fetchErrors = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) setErrorLogLoading(true);
+    try {
+      const res = await axios.get(`${API}/errors?limit=100`);
+      setErrors(res.data.errors || []);
+      setErrorLogTotal(res.data.total || 0);
+      setErrorLogFile(res.data.log_file || "");
+      setErrorLogLoadError(null);
+    } catch (e) {
+      console.error("Failed to fetch error log", e);
+      setErrorLogLoadError(errorDetail(e, "Could not load the error log"));
+    } finally {
+      if (!silent) setErrorLogLoading(false);
+    }
+  }, []);
+
+  const fetchSchedules = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API}/schedules`);
+      setSchedules(Array.isArray(res.data) ? res.data : []);
+      setSchedulesError(null);
+    } catch (e) {
+      console.error("Failed to fetch schedules", e);
+      setSchedulesError(errorDetail(e, "Could not load schedules"));
     }
   }, []);
 
@@ -103,45 +196,198 @@ export default function Dashboard() {
     fetchJobs();
     fetchStats();
     fetchSchedules();
-  }, [fetchJobs, fetchStats]);
+  }, [fetchJobs, fetchStats, fetchSchedules]);
 
-  const fetchSchedules = async () => {
+  useEffect(() => {
+    fetchErrors({ silent: true });
+    const interval = setInterval(() => fetchErrors({ silent: true }), 15000);
+    return () => clearInterval(interval);
+  }, [fetchErrors]);
+
+  // Report uncaught browser errors to the backend log so UI failures are visible too.
+  useEffect(() => {
+    const report = (message, stack, source) => {
+      if (!message) return;
+      const text = String(message);
+      if (/ResizeObserver loop|PerformanceServerTiming/i.test(text)) return;
+      axios.post(`${API}/errors/client`, {
+        message: text.slice(0, 2000),
+        stack: stack ? String(stack).slice(0, 8000) : null,
+        source,
+        context: { url: window.location.href },
+      }).catch(() => {});
+    };
+    const onError = (event) => {
+      report(event.message, event.error?.stack, "window.error");
+    };
+    const onUnhandledRejection = (event) => {
+      const reason = event.reason;
+      report(
+        reason?.message || String(reason || "Unhandled promise rejection"),
+        reason?.stack,
+        "unhandledrejection"
+      );
+    };
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    return () => {
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onUnhandledRejection);
+    };
+  }, []);
+
+
+  const loadGlobalPage = useCallback(async (pg, filterType = globalView) => {
+    if (!filterType) return;
+    const requestId = ++globalRequestRef.current;
+    setGlobalLoading(true);
+    setGlobalError(null);
     try {
-      const res = await axios.get(`${API}/schedules`);
-      setSchedules(res.data);
-    } catch (e) { console.error(e); }
-  };
+      const res = await axios.get(
+        `${API}/leads/all?filter_type=${filterType}&page=${pg}&per_page=50`
+      );
+      if (requestId !== globalRequestRef.current) return;
+      setGlobalLeads(res.data.leads || []);
+      setGlobalTotal(res.data.total || 0);
+      setGlobalPage(pg);
+      setGlobalError(null);
+    } catch (e) {
+      if (requestId !== globalRequestRef.current) return;
+      console.error("Failed to load global leads", e);
+      setGlobalError({
+        message: errorDetail(e, "Could not load leads. Please retry."),
+        page: pg,
+      });
+    } finally {
+      if (requestId === globalRequestRef.current) setGlobalLoading(false);
+    }
+  }, [globalView]);
 
-  const openGlobalView = async (filterType) => {
+  const openGlobalView = (filterType) => {
+    globalTriggerRef.current = {
+      all: "kpi-total-leads",
+      emails: "kpi-total-emails",
+      phones: "kpi-total-phones",
+    }[filterType];
+    globalRequestRef.current += 1;
     setGlobalView(filterType);
+    setGlobalLeads([]);
+    setGlobalTotal(0);
     setGlobalPage(1);
+    setGlobalError(null);
     setGlobalLoading(true);
-    try {
-      const res = await axios.get(`${API}/leads/all?filter_type=${filterType}&page=1&per_page=50`);
-      setGlobalLeads(res.data.leads);
-      setGlobalTotal(res.data.total);
-    } catch (e) { console.error(e); }
-    setGlobalLoading(false);
+    loadGlobalPage(1, filterType);
   };
 
-  const loadGlobalPage = async (pg) => {
-    setGlobalPage(pg);
-    setGlobalLoading(true);
-    try {
-      const res = await axios.get(`${API}/leads/all?filter_type=${globalView}&page=${pg}&per_page=50`);
-      setGlobalLeads(res.data.leads);
-      setGlobalTotal(res.data.total);
-    } catch (e) { console.error(e); }
-    setGlobalLoading(false);
+  const closeGlobalView = (open) => {
+    if (!open) {
+      globalRequestRef.current += 1;
+      setGlobalView(null);
+      setGlobalLoading(false);
+    }
   };
+
+  useEffect(() => {
+    selectedJobIdRef.current = selectedJobId;
+  }, [selectedJobId]);
+
+  useEffect(
+    () => () => {
+      clearTimeout(highlightTimerRef.current);
+    },
+    []
+  );
 
   const navigateToLead = (lead) => {
     setGlobalView(null);
-    setSelectedJobId(lead.job_id);
+    globalRequestRef.current += 1;
+    clearTimeout(highlightTimerRef.current);
+    if (lead.job_id !== selectedJobIdRef.current) {
+      selectedJobIdRef.current = lead.job_id;
+      setSelectedJobId(lead.job_id);
+      setSelectedJob(null);
+      setJobLoadError(null);
+      ownerSnapshotRef.current = null;
+    }
     setHighlightLeadId(lead.id);
-    // Clear highlight after 4 seconds
-    setTimeout(() => setHighlightLeadId(null), 4000);
+    highlightTimerRef.current = setTimeout(() => setHighlightLeadId(null), 5000);
   };
+
+  const selectJob = (jobId) => {
+    if (jobId !== selectedJobIdRef.current) {
+      clearTimeout(highlightTimerRef.current);
+      setHighlightLeadId(null);
+      selectedJobIdRef.current = jobId;
+      setSelectedJobId(jobId);
+      setSelectedJob(null);
+      setJobLoadError(null);
+      ownerSnapshotRef.current = null;
+    }
+    if (typeof window !== "undefined" && window.matchMedia("(max-width: 1023px)").matches) {
+      setSidebarOpen(false);
+    }
+  };
+
+  const handleJobData = useCallback((data) => {
+    setSelectedJob(data);
+    const prev = ownerSnapshotRef.current;
+    const next = {
+      jobId: data.id,
+      status: data.status,
+      owner_status: data.owner_status || null,
+      owner_run_id: data.owner_run_id || null,
+      owner_done: data.owner_done || 0,
+      owner_found: data.owner_found || 0,
+      owner_errors: data.owner_errors || 0,
+    };
+    if (prev && prev.jobId === data.id) {
+      if (prev.status !== next.status) {
+        fetchJobs();
+        if (["completed", "error"].includes(next.status)) fetchStats();
+      }
+      const ownerFinished =
+        ["completed", "failed"].includes(next.owner_status) &&
+        (prev.owner_status === "running" || prev.owner_run_id !== next.owner_run_id);
+      if (ownerFinished) {
+        if (next.owner_status === "completed") {
+          toast.success(
+            `Owner lookup finished — ${next.owner_found} owner${next.owner_found === 1 ? "" : "s"} found`
+          );
+        } else {
+          toast.error("Owner lookup failed — check the job error banner");
+        }
+        fetchJobs();
+        fetchErrors({ silent: true });
+      } else if (
+        next.owner_status === "running" &&
+        prev.owner_status === "running" &&
+        next.owner_errors > prev.owner_errors
+      ) {
+        fetchErrors({ silent: true });
+      }
+    }
+    ownerSnapshotRef.current = next;
+  }, [fetchJobs, fetchStats, fetchErrors]);
+
+  const refreshSelectedJob = useCallback(
+    async (jobId = selectedJobIdRef.current) => {
+      if (!jobId) return null;
+      try {
+        const res = await axios.get(`${API}/scrape/jobs/${jobId}`);
+        if (selectedJobIdRef.current !== jobId) return null;
+        handleJobData(res.data);
+        setJobLoadError(null);
+        return res.data;
+      } catch (e) {
+        console.error("Failed to refresh selected job", e);
+        if (selectedJobIdRef.current === jobId) {
+          setJobLoadError(errorDetail(e, "Could not refresh this job"));
+        }
+        return null;
+      }
+    },
+    [handleJobData]
+  );
 
   // Poll selected job
   useEffect(() => {
@@ -149,19 +395,18 @@ export default function Dashboard() {
     let active = true;
 
     const poll = async () => {
+      if (selectedJobIdRef.current !== selectedJobId) return;
       try {
         const res = await axios.get(`${API}/scrape/jobs/${selectedJobId}`);
-        if (!active) return;
-        setSelectedJob(res.data);
-        if (
-          res.data.status === "completed" ||
-          res.data.status === "error"
-        ) {
-          fetchJobs();
-          fetchStats();
-        }
+        if (!active || selectedJobIdRef.current !== selectedJobId) return;
+        handleJobData(res.data);
+        setJobLoadError(null);
       } catch (e) {
-        console.error(e);
+        if (!active) return;
+        console.error("Failed to poll selected job", e);
+        if (selectedJobIdRef.current === selectedJobId) {
+          setJobLoadError(errorDetail(e, "Could not load this job. Retrying automatically..."));
+        }
       }
     };
 
@@ -171,7 +416,7 @@ export default function Dashboard() {
       active = false;
       clearInterval(interval);
     };
-  }, [selectedJobId, fetchJobs, fetchStats]);
+  }, [selectedJobId, handleJobData]);
 
   const startScrape = async () => {
     if (!category.trim()) {
@@ -190,11 +435,11 @@ export default function Dashboard() {
           category: category.trim(),
           locations: validLocs.map(l => l.trim()),
         });
-        setSelectedJobId(res.data.id);
+        selectJob(res.data.id);
         toast.success(`Batch scrape started: ${validLocs.length} locations`);
         fetchJobs();
       } catch (e) {
-        toast.error(e.response?.data?.detail || "Failed to start batch scrape");
+        toast.error(errorDetail(e, "Failed to start batch scrape"));
       }
       setIsLoading(false);
     } else {
@@ -208,11 +453,11 @@ export default function Dashboard() {
           category: category.trim(),
           location: location.trim(),
         });
-        setSelectedJobId(res.data.id);
+        selectJob(res.data.id);
         toast.success("Scrape started");
         fetchJobs();
       } catch (e) {
-        toast.error(e.response?.data?.detail || "Failed to start scrape");
+        toast.error(errorDetail(e, "Failed to start scrape"));
       }
       setIsLoading(false);
     }
@@ -221,13 +466,9 @@ export default function Dashboard() {
   const updateLeadStatus = async (leadId, newStatus) => {
     try {
       await axios.patch(`${API}/leads/${leadId}/status`, { status: newStatus });
-      // Refresh the job to get updated leads
-      if (selectedJobId) {
-        const res = await axios.get(`${API}/scrape/jobs/${selectedJobId}`);
-        setSelectedJob(res.data);
-      }
+      await refreshSelectedJob(selectedJobId);
     } catch (e) {
-      toast.error("Failed to update lead status");
+      toast.error(errorDetail(e, "Failed to update lead status"));
     }
   };
 
@@ -237,8 +478,9 @@ export default function Dashboard() {
         `${API}/scrape/jobs/${selectedJobId}/extract-emails`
       );
       toast.success("Email extraction started");
+      await refreshSelectedJob(selectedJobId);
     } catch (e) {
-      toast.error("Failed to start email extraction");
+      toast.error(errorDetail(e, "Failed to start email extraction"));
     }
   };
 
@@ -248,10 +490,9 @@ export default function Dashboard() {
         `${API}/scrape/jobs/${selectedJobId}/analyze-reviews`
       );
       toast.success("Review analysis started");
+      await refreshSelectedJob(selectedJobId);
     } catch (e) {
-      toast.error(
-        e.response?.data?.detail || "Failed to start review analysis"
-      );
+      toast.error(errorDetail(e, "Failed to start review analysis"));
     }
   };
 
@@ -261,19 +502,46 @@ export default function Dashboard() {
         `${API}/scrape/jobs/${selectedJobId}/enrich`
       );
       toast.success("Data enrichment started - Googling each lead for missing info");
+      await refreshSelectedJob(selectedJobId);
     } catch (e) {
-      toast.error("Failed to start enrichment");
+      toast.error(errorDetail(e, "Failed to start enrichment"));
     }
   };
 
-  const startInvestigation = async () => {
+  const startInvestigation = async (force = false) => {
+    if (!selectedJobId) return false;
     try {
       await axios.post(
-        `${API}/scrape/jobs/${selectedJobId}/investigate`
+        `${API}/scrape/jobs/${selectedJobId}/investigate${force ? "?force=true" : ""}`
       );
-      toast.success("Owner investigation started - checking SOS records, Google, LinkedIn");
+      toast.success(
+        force
+          ? "Owner re-check started for every lead in this job"
+          : "Owner lookup started — checking business websites and available registries"
+      );
+      await refreshSelectedJob(selectedJobId);
+      return true;
     } catch (e) {
-      toast.error("Failed to start investigation");
+      toast.error(errorDetail(e, "Failed to start owner lookup"));
+      return false;
+    }
+  };
+
+  const investigateSelected = async (leadIds) => {
+    if (!selectedJobId || !leadIds?.length) return false;
+    try {
+      const res = await axios.post(`${API}/leads/investigate-bulk`, {
+        lead_ids: leadIds,
+      });
+      const count = res.data?.count ?? leadIds.length;
+      toast.success(
+        `Owner lookup started for ${count} selected lead${count === 1 ? "" : "s"}`
+      );
+      await refreshSelectedJob(selectedJobId);
+      return true;
+    } catch (e) {
+      toast.error(errorDetail(e, "Failed to start owner lookup for selected leads"));
+      return false;
     }
   };
 
@@ -286,31 +554,57 @@ export default function Dashboard() {
       const url = window.URL.createObjectURL(new Blob([response.data]));
       const link = document.createElement("a");
       link.href = url;
-      link.setAttribute(
-        "download",
-        `${selectedJob?.category || "leads"}_${selectedJob?.location || "export"}.csv`
-      );
+      const header =
+        response.headers?.["content-disposition"] ||
+        response.headers?.["Content-Disposition"] ||
+        "";
+      const filename =
+        filenameFromDisposition(header) || csvFallbackFilename(selectedJob);
+      link.setAttribute("download", filename.replace(/[\\/:*?"<>|]/g, "_"));
       document.body.appendChild(link);
       link.click();
       link.remove();
       window.URL.revokeObjectURL(url);
     } catch (e) {
-      toast.error("Failed to download CSV");
+      let message = errorDetail(e, "Failed to download CSV");
+      if (e?.response?.data instanceof Blob) {
+        try {
+          const parsed = JSON.parse(await e.response.data.text());
+          if (typeof parsed?.detail === "string") message = parsed.detail;
+        } catch {
+          // Keep the generic message when the error body is not JSON.
+        }
+      }
+      toast.error(message);
     }
   };
 
-  const deleteJob = async (jobId) => {
+  const deleteJob = async (jobId, jobLabel) => {
+    const label = jobLabel || "this";
+    if (
+      !window.confirm(
+        `Delete the ${label} job and all of its leads, notes, and email history? This cannot be undone.`
+      )
+    ) {
+      return;
+    }
     try {
       await axios.delete(`${API}/scrape/jobs/${jobId}`);
-      if (selectedJobId === jobId) {
+      if (selectedJobIdRef.current === jobId) {
+        selectedJobIdRef.current = null;
         setSelectedJobId(null);
         setSelectedJob(null);
+        setJobLoadError(null);
+        ownerSnapshotRef.current = null;
+        clearTimeout(highlightTimerRef.current);
+        setHighlightLeadId(null);
       }
       fetchJobs();
       fetchStats();
+      fetchErrors({ silent: true });
       toast.success("Job deleted");
     } catch (e) {
-      toast.error("Failed to delete job");
+      toast.error(errorDetail(e, "Failed to delete job"));
     }
   };
 
@@ -329,7 +623,7 @@ export default function Dashboard() {
       setShowScheduleDialog(false);
       fetchSchedules();
     } catch (e) {
-      toast.error(e.response?.data?.detail || "Failed to create schedule");
+      toast.error(errorDetail(e, "Failed to create schedule"));
     }
   };
 
@@ -337,19 +631,47 @@ export default function Dashboard() {
     try {
       await axios.put(`${API}/schedules/${id}`, { enabled });
       fetchSchedules();
-    } catch (e) { toast.error("Failed to update schedule"); }
+    } catch (e) { toast.error(errorDetail(e, "Failed to update schedule")); }
   };
 
-  const deleteSchedule = async (id) => {
+  const deleteSchedule = async (id, scheduleLabel) => {
+    if (
+      !window.confirm(
+        `Delete the scheduled scrape${scheduleLabel ? ` for ${scheduleLabel}` : ""}? Future runs will stop.`
+      )
+    ) {
+      return;
+    }
     try {
       await axios.delete(`${API}/schedules/${id}`);
       fetchSchedules();
       toast.success("Schedule deleted");
-    } catch (e) { toast.error("Failed to delete schedule"); }
+    } catch (e) { toast.error(errorDetail(e, "Failed to delete schedule")); }
   };
 
   const isJobActive = selectedJob && !["completed", "error"].includes(selectedJob.status);
   const leads = selectedJob?.leads || [];
+  const ownerStatus = selectedJob?.owner_status || null;
+  const ownerHeartbeatMs = selectedJob?.owner_heartbeat
+    ? Date.parse(selectedJob.owner_heartbeat)
+    : NaN;
+  const ownerStale =
+    ownerStatus === "running" &&
+    Number.isFinite(ownerHeartbeatMs) &&
+    Date.now() - ownerHeartbeatMs > OWNER_HEARTBEAT_STALE_MS;
+  const ownerRunning = ownerStatus === "running" && !ownerStale;
+  const ownerDone = selectedJob?.owner_done || 0;
+  const ownerTotal = selectedJob?.owner_total || 0;
+  const ownerFound = selectedJob?.owner_found || 0;
+  const ownerErrors = selectedJob?.owner_errors || 0;
+  const ownerProgress = Math.max(
+    0,
+    Math.min(
+      100,
+      selectedJob?.owner_progress ??
+        (ownerTotal > 0 ? Math.round((ownerDone / ownerTotal) * 100) : 0)
+    )
+  );
 
   const statusColor = {
     pending: "text-muted-foreground",
@@ -378,33 +700,93 @@ export default function Dashboard() {
       <div className="flex h-screen overflow-hidden">
         {/* Mobile toggle */}
         <button
+          type="button"
           data-testid="sidebar-toggle-btn"
-          className="fixed top-3 left-3 z-50 lg:hidden p-2 border bg-background"
-          onClick={() => setSidebarOpen(!sidebarOpen)}
+          className="fixed top-2 left-2 z-50 lg:hidden h-11 w-11 inline-flex items-center justify-center border bg-background shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          onClick={() => setSidebarOpen((open) => !open)}
+          aria-label={sidebarOpen ? "Close menu" : "Open menu"}
+          aria-expanded={sidebarOpen}
+          aria-controls="app-sidebar"
+          title={sidebarOpen ? "Close menu" : "Open menu"}
         >
           {sidebarOpen ? <X size={18} /> : <Menu size={18} />}
         </button>
 
+        {sidebarOpen && (
+          <div
+            data-testid="sidebar-backdrop"
+            className="fixed inset-0 bg-black/30 z-30 lg:hidden"
+            onClick={() => setSidebarOpen(false)}
+            aria-hidden="true"
+          />
+        )}
+
         {/* Sidebar */}
         <aside
+          id="app-sidebar"
+          aria-label="Scrape controls and job history"
           className={`${
             sidebarOpen ? "translate-x-0" : "-translate-x-full"
-          } fixed lg:relative lg:translate-x-0 z-40 w-[320px] h-screen border-r bg-background flex flex-col transition-transform duration-150`}
+          } fixed lg:relative lg:translate-x-0 z-40 w-[320px] max-w-[85vw] h-screen border-r bg-background flex flex-col transition-transform duration-150`}
         >
           {/* Logo */}
-          <div className="p-4 border-b">
-            <h1 className="font-heading text-xl font-extrabold tracking-tight text-foreground">
-              LEADHUNTER
-            </h1>
-            <p className="text-xs text-muted-foreground font-body mt-0.5">
-              Google Maps Lead Scraper
-            </p>
+          <div className="p-4 pl-14 lg:pl-4 border-b flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <h1 className="font-heading text-xl font-extrabold tracking-tight text-foreground">
+                LEADHUNTER
+              </h1>
+              <p className="text-xs text-muted-foreground font-body mt-0.5">
+                Google Maps Lead Scraper
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="open-error-log-btn"
+              onClick={(e) => {
+                errorLogTriggerRef.current = e.currentTarget;
+                setShowErrorLog(true);
+                fetchErrors();
+              }}
+              aria-label={
+                errorLogLoadError
+                  ? "View application error log (loading failed)"
+                  : "View application error log"
+              }
+              title="View application error log"
+              className={`mt-0.5 shrink-0 inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wide border px-2 py-1.5 min-h-[32px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                errorLogLoadError
+                  ? "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                  : errorLogTotal > 0
+                  ? "border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                  : "text-muted-foreground hover:bg-secondary hover:text-foreground"
+              }`}
+            >
+              <Bug size={12} />
+              Error Log
+              {errorLogLoadError && (
+                <span
+                  data-testid="error-log-load-error"
+                  title={errorLogLoadError}
+                  className="inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-white text-[9px] leading-none"
+                >
+                  !
+                </span>
+              )}
+              {errorLogTotal > 0 && (
+                <span
+                  data-testid="error-log-count"
+                  className="inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[9px] leading-none"
+                >
+                  {errorLogTotal > 99 ? "99+" : errorLogTotal}
+                </span>
+              )}
+            </button>
           </div>
 
           {/* Search Form */}
           <div className="p-4 border-b space-y-3">
             <div>
-              <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-1 block">
+              <label htmlFor="category-input" className="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-1 block">
                 Category
               </label>
               <div className="relative">
@@ -413,6 +795,7 @@ export default function Dashboard() {
                   className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
                 />
                 <Input
+                  id="category-input"
                   data-testid="search-category-input"
                   value={category}
                   onChange={(e) => setCategory(e.target.value)}
@@ -425,17 +808,29 @@ export default function Dashboard() {
 
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
+                <label
+                  htmlFor={batchMode ? undefined : "location-input"}
+                  className="text-xs font-medium text-muted-foreground uppercase tracking-wider"
+                >
                   {batchMode ? "Locations" : "Location"}
                 </label>
                 <button
+                  type="button"
                   data-testid="batch-mode-toggle"
+                  aria-pressed={batchMode}
                   onClick={() => {
-                    setBatchMode(!batchMode);
-                    if (!batchMode) setLocations([location || ""]);
-                    else setLocation(locations[0] || "");
+                    if (batchMode) {
+                      setLocation(locations.find((v) => v.trim()) || location || "");
+                      setBatchMode(false);
+                    } else {
+                      // Keep previously entered cities when toggling multi-city off and on.
+                      setLocations((prev) =>
+                        prev.some((v) => v.trim()) ? prev : [location || ""]
+                      );
+                      setBatchMode(true);
+                    }
                   }}
-                  className={`text-[10px] font-mono px-1.5 py-0.5 border transition-colors ${
+                  className={`text-[10px] font-mono px-2 py-1 border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
                     batchMode
                       ? "bg-primary text-primary-foreground border-primary"
                       : "text-muted-foreground hover:border-foreground/30"
@@ -453,6 +848,7 @@ export default function Dashboard() {
                         <MapPin size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
                         <Input
                           data-testid={`batch-location-${i}`}
+                          aria-label={`Location ${i + 1}`}
                           value={loc}
                           onChange={(e) => {
                             const updated = [...locations];
@@ -466,9 +862,12 @@ export default function Dashboard() {
                       </div>
                       {locations.length > 1 && (
                         <button
+                          type="button"
                           data-testid={`remove-location-${i}`}
+                          aria-label={`Remove location ${i + 1}`}
+                          title="Remove location"
                           onClick={() => setLocations(locations.filter((_, j) => j !== i))}
-                          className="p-1 text-muted-foreground hover:text-destructive"
+                          className="h-8 w-8 shrink-0 inline-flex items-center justify-center text-muted-foreground hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                         >
                           <X size={14} />
                         </button>
@@ -477,9 +876,10 @@ export default function Dashboard() {
                   ))}
                   {locations.length < 10 && (
                     <button
+                      type="button"
                       data-testid="add-location-btn"
                       onClick={() => setLocations([...locations, ""])}
-                      className="text-[11px] text-primary hover:underline flex items-center gap-1 font-body"
+                      className="text-[11px] text-primary hover:underline flex items-center gap-1 font-body py-1"
                     >
                       <Plus size={12} />Add location
                     </button>
@@ -489,6 +889,7 @@ export default function Dashboard() {
                 <div className="relative">
                   <MapPin size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
                   <Input
+                    id="location-input"
                     data-testid="search-location-input"
                     value={location}
                     onChange={(e) => setLocation(e.target.value)}
@@ -504,9 +905,11 @@ export default function Dashboard() {
             <div className="flex flex-wrap gap-1.5">
               {QUICK_CATEGORIES.map((cat) => (
                 <button
+                  type="button"
                   key={cat}
                   data-testid={`quick-cat-${cat.toLowerCase()}`}
                   onClick={() => setCategory(cat)}
+                  aria-pressed={category === cat}
                   className={`text-[11px] px-2 py-0.5 border font-mono transition-colors ${
                     category === cat
                       ? "bg-primary text-primary-foreground border-primary"
@@ -520,6 +923,7 @@ export default function Dashboard() {
 
             <div className="flex gap-2">
               <Button
+                type="button"
                 data-testid="start-scrape-btn"
                 onClick={startScrape}
                 disabled={isLoading}
@@ -535,9 +939,15 @@ export default function Dashboard() {
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
+                    type="button"
                     data-testid="open-schedule-btn"
                     variant="outline"
-                    onClick={() => setShowScheduleDialog(true)}
+                    aria-label="Schedule recurring scrape"
+                    title="Schedule recurring scrape"
+                    onClick={(e) => {
+                      scheduleTriggerRef.current = e.currentTarget;
+                      setShowScheduleDialog(true);
+                    }}
                     className="h-9 px-2.5 rounded-sm"
                   >
                     <CalendarClock size={16} />
@@ -561,17 +971,37 @@ export default function Dashboard() {
           </div>
 
           {/* Active Schedules */}
-          {schedules.length > 0 && (
+          {(schedules.length > 0 || schedulesError) && (
             <div className="border-b">
               <div className="p-3 border-b">
                 <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
                   Schedules ({schedules.length})
                 </span>
               </div>
+              {schedulesError && (
+                <div
+                  role="alert"
+                  data-testid="schedules-load-error"
+                  className="m-2 p-2 border border-amber-200 bg-amber-50 text-[11px] text-amber-800 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="flex items-start gap-1.5">
+                    <AlertCircle size={12} className="shrink-0 mt-0.5" />
+                    {schedulesError}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={fetchSchedules}
+                    className="underline font-medium hover:text-amber-950"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
               {schedules.map((s) => (
                 <div key={s.id} className="group flex items-center gap-2 px-3 py-2 border-b" data-testid={`schedule-item-${s.id}`}>
                   <Switch
                     data-testid={`schedule-toggle-${s.id}`}
+                    aria-label={`${s.category} in ${s.location} schedule`}
                     checked={s.enabled}
                     onCheckedChange={(checked) => toggleSchedule(s.id, checked)}
                     className="scale-75"
@@ -591,9 +1021,12 @@ export default function Dashboard() {
                     </div>
                   </div>
                   <button
+                    type="button"
                     data-testid={`delete-schedule-${s.id}`}
-                    onClick={() => deleteSchedule(s.id)}
-                    className="opacity-0 group-hover:opacity-100 p-1 hover:text-destructive transition-all"
+                    aria-label={`Delete schedule for ${s.category} in ${s.location}`}
+                    title="Delete schedule"
+                    onClick={() => deleteSchedule(s.id, `${s.category} in ${s.location}`)}
+                    className="h-8 w-8 shrink-0 inline-flex items-center justify-center text-muted-foreground opacity-70 group-hover:opacity-100 hover:opacity-100 hover:text-destructive focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary transition-all"
                   >
                     <Trash2 size={12} />
                   </button>
@@ -609,7 +1042,26 @@ export default function Dashboard() {
                 Recent Jobs ({jobs.length})
               </span>
             </div>
-            {jobs.length === 0 ? (
+            {jobsError && (
+              <div
+                role="alert"
+                data-testid="jobs-load-error"
+                className="m-2 p-2 border border-amber-200 bg-amber-50 text-[11px] text-amber-800 flex flex-wrap items-center justify-between gap-2"
+              >
+                <span className="flex items-start gap-1.5">
+                  <AlertCircle size={12} className="shrink-0 mt-0.5" />
+                  {jobsError}
+                </span>
+                <button
+                  type="button"
+                  onClick={fetchJobs}
+                  className="underline font-medium hover:text-amber-950"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {!jobsError && jobs.length === 0 ? (
               <div className="p-4 text-center text-xs text-muted-foreground">
                 No jobs yet. Start a scrape above.
               </div>
@@ -617,15 +1069,19 @@ export default function Dashboard() {
               jobs.map((job) => (
                 <div
                   key={job.id}
-                  data-testid={`job-item-${job.id}`}
-                  onClick={() => setSelectedJobId(job.id)}
-                  className={`group flex items-center gap-2 px-3 py-2.5 border-b cursor-pointer transition-colors ${
+                  className={`group flex items-center gap-1 pr-2 border-b transition-colors ${
                     selectedJobId === job.id
                       ? "bg-secondary"
                       : "hover:bg-secondary/50"
                   }`}
                 >
-                  <div className="flex-1 min-w-0">
+                  <button
+                    type="button"
+                    data-testid={`job-item-${job.id}`}
+                    aria-current={selectedJobId === job.id ? "true" : undefined}
+                    onClick={() => selectJob(job.id)}
+                    className="flex-1 min-w-0 text-left px-3 py-2.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
+                  >
                     <div className="text-sm font-medium truncate">
                       {job.category}
                     </div>
@@ -647,17 +1103,20 @@ export default function Dashboard() {
                         </span>
                       )}
                     </div>
-                  </div>
-                  <div className="flex items-center gap-1">
+                  </button>
+                  <div className="flex items-center gap-0.5 shrink-0">
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <button
+                          type="button"
                           data-testid={`delete-job-${job.id}`}
+                          aria-label={`Delete job ${job.category} in ${job.location}`}
+                          title="Delete job"
                           onClick={(e) => {
                             e.stopPropagation();
-                            deleteJob(job.id);
+                            deleteJob(job.id, `${job.category} in ${job.location}`);
                           }}
-                          className="opacity-0 group-hover:opacity-100 p-1 hover:text-destructive transition-all"
+                          className="h-8 w-8 inline-flex items-center justify-center text-muted-foreground opacity-70 group-hover:opacity-100 hover:opacity-100 hover:text-destructive focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary transition-all"
                         >
                           <Trash2 size={13} />
                         </button>
@@ -676,53 +1135,127 @@ export default function Dashboard() {
         </aside>
 
         {/* Main Content */}
-        <main className="flex-1 flex flex-col overflow-hidden">
+        <main className="flex-1 flex flex-col overflow-hidden min-w-0">
           {/* KPI Bar */}
           <div className="border-b grid grid-cols-3 lg:grid-cols-5 divide-x">
             <KpiCard
               label="Total Leads"
-              value={stats.total_leads}
+              value={statsError && !statsLoaded ? "—" : stats.total_leads}
               icon={<Users size={16} />}
               testId="kpi-total-leads"
               onClick={() => openGlobalView("all")}
             />
             <KpiCard
               label="Emails Found"
-              value={stats.total_emails}
+              value={statsError && !statsLoaded ? "—" : stats.total_emails}
               icon={<AtSign size={16} />}
               testId="kpi-total-emails"
               onClick={() => openGlobalView("emails")}
             />
             <KpiCard
               label="Phones Found"
-              value={stats.total_phones}
+              value={statsError && !statsLoaded ? "—" : stats.total_phones}
               icon={<Phone size={16} />}
               testId="kpi-total-phones"
               onClick={() => openGlobalView("phones")}
             />
             <KpiCard
               label="Avg Score"
-              value={stats.avg_lead_score}
+              value={statsError && !statsLoaded ? "—" : stats.avg_lead_score}
               icon={<Target size={16} />}
               testId="kpi-avg-score"
               mono
             />
             <KpiCard
               label="Total Jobs"
-              value={stats.total_jobs}
+              value={statsError && !statsLoaded ? "—" : stats.total_jobs}
               icon={<BarChart3 size={16} />}
               testId="kpi-total-jobs"
             />
           </div>
+          {statsError && (
+            <div
+              role="alert"
+              data-testid="stats-load-error"
+              className="px-4 py-2 border-b border-amber-200 bg-amber-50 text-xs text-amber-800 flex flex-wrap items-center justify-between gap-2"
+            >
+              <span className="flex items-start gap-1.5">
+                <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                Summary stats unavailable: {statsError}
+              </span>
+              <button
+                type="button"
+                onClick={fetchStats}
+                className="underline font-medium hover:text-amber-950"
+              >
+                Retry
+              </button>
+            </div>
+          )}
 
           {/* Content */}
-          {!selectedJob ? (
+          {!selectedJobId ? (
             <EmptyState />
+          ) : !selectedJob ? (
+            jobLoadError ? (
+              <div className="flex-1 flex items-center justify-center p-6">
+                <div
+                  role="alert"
+                  data-testid="job-load-error"
+                  className="max-w-md w-full p-4 border border-amber-200 bg-amber-50 text-sm text-amber-900 space-y-2"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertCircle size={16} className="shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-medium">Could not load this job</div>
+                      <div className="text-xs mt-1 break-words">{jobLoadError}</div>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => refreshSelectedJob(selectedJobId)}
+                    className="h-8 text-xs"
+                  >
+                    <RefreshCw size={12} className="mr-1.5" />
+                    Retry
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex-1 p-6 space-y-3" data-testid="job-loading">
+                <Skeleton className="h-10 w-full" />
+                <Skeleton className="h-8 w-2/3" />
+                {[...Array(6)].map((_, i) => (
+                  <Skeleton key={i} className="h-8 w-full" />
+                ))}
+              </div>
+            )
           ) : (
             <div className="flex-1 flex flex-col overflow-hidden">
+              {jobLoadError && (
+                <div
+                  role="alert"
+                  data-testid="job-load-error"
+                  className="mx-4 mt-2 p-2.5 border border-amber-200 bg-amber-50 text-xs text-amber-800 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="flex items-start gap-1.5">
+                    <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                    Could not refresh this job: {jobLoadError}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => refreshSelectedJob(selectedJobId)}
+                    className="underline font-medium hover:text-amber-950"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
               {/* Toolbar */}
-              <div className="flex items-center justify-between px-4 py-2.5 border-b bg-background">
-                <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b bg-background">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
                   <h2 className="font-heading text-base font-semibold tracking-tight">
                     {selectedJob.category}{" "}
                     <span className="text-muted-foreground font-body font-normal text-sm">
@@ -742,16 +1275,17 @@ export default function Dashboard() {
                     </Badge>
                   )}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
+                        type="button"
                         data-testid="extract-emails-btn"
                         variant="outline"
                         size="sm"
                         onClick={startEmailExtraction}
                         disabled={isJobActive || leads.length === 0}
-                        className="h-7 text-xs font-body rounded-sm"
+                        className="h-9 lg:h-7 text-xs font-body rounded-sm"
                       >
                         <Mail size={13} className="mr-1.5" />
                         Extract Emails
@@ -763,12 +1297,13 @@ export default function Dashboard() {
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
+                        type="button"
                         data-testid="analyze-reviews-btn"
                         variant="outline"
                         size="sm"
                         onClick={startReviewAnalysis}
                         disabled={isJobActive || leads.length === 0}
-                        className="h-7 text-xs font-body rounded-sm"
+                        className="h-9 lg:h-7 text-xs font-body rounded-sm"
                       >
                         <MessageSquareWarning size={13} className="mr-1.5" />
                         Reviews
@@ -782,12 +1317,13 @@ export default function Dashboard() {
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
+                        type="button"
                         data-testid="enrich-data-btn"
                         variant="outline"
                         size="sm"
                         onClick={startEnrichment}
                         disabled={isJobActive || leads.length === 0}
-                        className="h-7 text-xs font-body rounded-sm"
+                        className="h-9 lg:h-7 text-xs font-body rounded-sm"
                       >
                         <Sparkles size={13} className="mr-1.5" />
                         Enrich
@@ -801,31 +1337,58 @@ export default function Dashboard() {
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
+                        type="button"
                         data-testid="find-owners-btn"
                         variant="outline"
                         size="sm"
-                        onClick={startInvestigation}
-                        disabled={isJobActive || leads.length === 0}
-                        className="h-7 text-xs font-body rounded-sm"
+                        onClick={() => startInvestigation(false)}
+                        disabled={leads.length === 0 || ownerRunning}
+                        className="h-9 lg:h-7 text-xs font-body rounded-sm"
                       >
-                        <UserSearch size={13} className="mr-1.5" />
-                        Find Owners
+                        {ownerRunning ? (
+                          <Loader2 size={13} className="mr-1.5 animate-spin" />
+                        ) : (
+                          <UserSearch size={13} className="mr-1.5" />
+                        )}
+                        {ownerRunning ? "Finding Owners..." : "Find Owners"}
                       </Button>
                     </TooltipTrigger>
                     <TooltipContent>
-                      Find business owners via SOS records, Google, LinkedIn
+                      Look up owners from business websites and available public registries. Existing found owners are skipped.
                     </TooltipContent>
                   </Tooltip>
 
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
+                        type="button"
+                        data-testid="recheck-owners-btn"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => startInvestigation(true)}
+                        disabled={leads.length === 0 || ownerRunning}
+                        className="h-9 lg:h-7 text-xs font-body rounded-sm"
+                        aria-label="Re-check owners for every lead"
+                      >
+                        <RefreshCw size={13} className={`mr-1.5 ${ownerRunning ? "animate-spin" : ""}`} />
+                        Re-check
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      Re-run owner lookup for every lead, including already-found owners
+                    </TooltipContent>
+                  </Tooltip>
+
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
                         data-testid="export-csv-btn"
                         variant="outline"
                         size="sm"
                         onClick={downloadCSV}
                         disabled={leads.length === 0}
-                        className="h-7 text-xs font-body rounded-sm"
+                        className="h-9 lg:h-7 text-xs font-body rounded-sm"
                       >
                         <Download size={13} className="mr-1.5" />
                         CSV
@@ -858,11 +1421,113 @@ export default function Dashboard() {
                 </div>
               )}
 
+              {/* Owner lookup progress / outcome */}
+              {ownerStatus && (
+                <div className="px-4 py-2 border-b space-y-1.5" data-testid="owner-status-strip">
+                  {ownerStatus === "running" && !ownerStale && (
+                    <div data-testid="owner-progress-bar">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                          <Loader2 size={13} className="animate-spin text-primary" />
+                          Finding owners: {ownerDone} of {ownerTotal || "?"}
+                        </span>
+                        <span data-testid="owner-found-count">{ownerFound} found</span>
+                        {ownerErrors > 0 && (
+                          <span data-testid="owner-error-count" className="text-amber-700">
+                            {ownerErrors} unavailable/errors
+                          </span>
+                        )}
+                        <span className="text-[11px] font-mono">{ownerProgress}%</span>
+                      </div>
+                      <Progress
+                        value={ownerProgress}
+                        className="h-1 rounded-none mt-1.5"
+                      />
+                    </div>
+                  )}
+                  {ownerStatus === "running" && ownerStale && (
+                    <div
+                      role="status"
+                      data-testid="owner-stale-warning"
+                      className="p-2 border border-amber-200 bg-amber-50 text-xs text-amber-800 flex items-start gap-2"
+                    >
+                      <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                      <span className="flex-1">
+                        No progress update for over 5 minutes (last: {ownerDone} of {ownerTotal || "?"}, {ownerFound} found). The lookup may have been interrupted; use Re-check to restart it.
+                      </span>
+                    </div>
+                  )}
+                  {(ownerStatus === "completed" || ownerStatus === "failed") && (
+                    <div
+                      data-testid="owner-summary"
+                      className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground"
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                        {ownerStatus === "completed" ? (
+                          <CheckCircle2 size={13} className="text-emerald-600" />
+                        ) : (
+                          <AlertCircle size={13} className="text-red-600" />
+                        )}
+                        {ownerStatus === "completed" ? "Owner lookup complete" : "Owner lookup failed"}
+                      </span>
+                      <span>{ownerFound} found</span>
+                      <span>{ownerDone} checked</span>
+                      {ownerErrors > 0 && (
+                        <span className="text-amber-700">{ownerErrors} unavailable/errors</span>
+                      )}
+                      {selectedJob.owner_completed_at && (
+                        <span className="text-[11px] font-mono">
+                          {new Date(selectedJob.owner_completed_at).toLocaleString()}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {(ownerStatus === "completed" || ownerStatus === "failed") && selectedJob.owner_error && (
+                    <div
+                      role={ownerStatus === "failed" ? "alert" : "status"}
+                      data-testid="owner-error-banner"
+                      className={`p-2 border text-xs flex items-start gap-2 ${
+                        ownerStatus === "failed"
+                          ? "border-red-200 bg-red-50 text-red-700"
+                          : "border-amber-200 bg-amber-50 text-amber-800"
+                      }`}
+                    >
+                      <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                      <span className="break-words">{selectedJob.owner_error}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Error message */}
               {selectedJob.status === "error" && selectedJob.error_message && (
-                <div className="mx-4 mt-2 p-2.5 border border-destructive/30 bg-red-50 text-xs text-red-700 flex items-start gap-2">
+                <div
+                  data-testid="job-error-banner"
+                  className="mx-4 mt-2 p-2.5 border border-destructive/30 bg-red-50 text-xs text-red-700 flex items-start gap-2"
+                >
                   <AlertCircle size={14} className="shrink-0 mt-0.5" />
-                  <span className="font-mono">{selectedJob.error_message}</span>
+                  <div className="flex-1 min-w-0">
+                    {selectedJob.failed_stage && (
+                      <div className="text-[10px] font-mono uppercase tracking-wide text-red-600/80 mb-1">
+                        Failed during: {selectedJob.failed_stage}
+                      </div>
+                    )}
+                    <div className="font-mono whitespace-pre-wrap break-words">
+                      {selectedJob.error_message}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="job-error-log-btn"
+                      onClick={(e) => {
+                        errorLogTriggerRef.current = e.currentTarget;
+                        setShowErrorLog(true);
+                        fetchErrors();
+                      }}
+                      className="mt-1.5 inline-flex items-center gap-1 underline underline-offset-2 hover:text-red-900"
+                    >
+                      <Bug size={11} /> Open Error Log
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -875,7 +1540,15 @@ export default function Dashboard() {
                     ))}
                   </div>
                 ) : (
-                  <LeadTable leads={leads} onStatusChange={updateLeadStatus} highlightLeadId={highlightLeadId} />
+                  <LeadTable
+                    key={selectedJob.id}
+                    leads={leads}
+                    onStatusChange={updateLeadStatus}
+                    highlightLeadId={highlightLeadId}
+                    onLeadRefresh={() => refreshSelectedJob(selectedJob.id)}
+                    onInvestigateSelected={investigateSelected}
+                    ownerRunning={ownerRunning}
+                  />
                 )}
               </div>
             </div>
@@ -884,16 +1557,30 @@ export default function Dashboard() {
       </div>
 
       {/* Global Leads View Dialog */}
-      <Dialog open={!!globalView} onOpenChange={() => setGlobalView(null)}>
-        <DialogContent className="max-w-4xl max-h-[85vh] flex flex-col">
+      <Dialog open={!!globalView} onOpenChange={closeGlobalView}>
+        <DialogContent
+          data-testid="global-leads-dialog"
+          className="max-w-4xl max-h-[85vh] flex flex-col"
+          onCloseAutoFocus={(e) => {
+            const trigger = globalTriggerRef.current
+              ? document.querySelector(`[data-testid="${globalTriggerRef.current}"]`)
+              : null;
+            if (trigger) {
+              e.preventDefault();
+              trigger.focus();
+            }
+          }}
+        >
           <DialogHeader>
             <DialogTitle className="font-heading">
               {globalView === "all" && "All Leads"}
               {globalView === "emails" && "Leads with Emails"}
               {globalView === "phones" && "Leads with Phone Numbers"}
-              <span className="text-muted-foreground font-body font-normal text-sm ml-2">
-                ({globalTotal} total)
-              </span>
+              {!globalLoading && !globalError && (
+                <span className="text-muted-foreground font-body font-normal text-sm ml-2">
+                  ({globalTotal} total)
+                </span>
+              )}
             </DialogTitle>
             <DialogDescription>
               Across all scrape jobs, sorted by lead score
@@ -901,22 +1588,58 @@ export default function Dashboard() {
           </DialogHeader>
 
           <div className="flex-1 overflow-auto custom-scrollbar -mx-6 px-6">
-            {globalLoading ? (
+            {globalError && (
+              <div
+                role="alert"
+                data-testid="global-load-error"
+                className="my-3 p-3 border border-red-200 bg-red-50 text-xs text-red-700 flex flex-wrap items-start justify-between gap-2"
+              >
+                <span className="flex items-start gap-2 flex-1 min-w-[200px]">
+                  <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                  <span>
+                    {globalError.message}
+                    {globalLeads.length > 0 && ` Showing page ${globalPage} from before the failure.`}
+                  </span>
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => loadGlobalPage(globalError.page)}
+                  className="h-8 text-xs shrink-0"
+                >
+                  <RefreshCw size={12} className="mr-1.5" />
+                  Retry
+                </Button>
+              </div>
+            )}
+            {globalLoading && globalLeads.length === 0 ? (
               <div className="space-y-2 py-4">
                 {[...Array(8)].map((_, i) => <Skeleton key={i} className="h-10 w-full" />)}
               </div>
+            ) : globalLeads.length === 0 ? (
+              !globalError && (
+                <div
+                  data-testid="global-empty-state"
+                  className="py-12 text-center text-sm text-muted-foreground"
+                >
+                  {globalView === "emails" && "No leads with emails found."}
+                  {globalView === "phones" && "No leads with phone numbers found."}
+                  {globalView === "all" && "No leads yet."}
+                </div>
+              )
             ) : (
               <table className="w-full text-sm" data-testid="global-leads-table">
                 <thead className="sticky top-0 bg-background z-10">
                   <tr className="border-b text-left">
-                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">#</th>
-                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">Name</th>
-                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">Phone</th>
-                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">Email</th>
-                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">Score</th>
-                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">Pipeline</th>
-                    <th className="py-2 pr-3 text-xs font-medium text-muted-foreground">Source</th>
-                    <th className="py-2 text-xs font-medium text-muted-foreground">Scraped</th>
+                    <th scope="col" className="py-2 pr-3 text-xs font-medium text-muted-foreground">#</th>
+                    <th scope="col" className="py-2 pr-3 text-xs font-medium text-muted-foreground">Name</th>
+                    <th scope="col" className="py-2 pr-3 text-xs font-medium text-muted-foreground">Phone</th>
+                    <th scope="col" className="py-2 pr-3 text-xs font-medium text-muted-foreground">Email</th>
+                    <th scope="col" className="py-2 pr-3 text-xs font-medium text-muted-foreground">Score</th>
+                    <th scope="col" className="py-2 pr-3 text-xs font-medium text-muted-foreground">Pipeline</th>
+                    <th scope="col" className="py-2 pr-3 text-xs font-medium text-muted-foreground">Source</th>
+                    <th scope="col" className="py-2 text-xs font-medium text-muted-foreground">Scraped</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -930,7 +1653,20 @@ export default function Dashboard() {
                       closed_lost: "text-red-700 bg-red-50",
                     }[lead.pipeline_status || "new"] || "text-muted-foreground bg-muted";
                     return (
-                      <tr key={lead.id} className="border-b hover:bg-secondary/30 transition-colors cursor-pointer" data-testid={`global-lead-row-${idx}`} onClick={() => navigateToLead(lead)}>
+                      <tr
+                        key={lead.id}
+                        tabIndex={0}
+                        className="border-b hover:bg-secondary/30 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
+                        data-testid={`global-lead-row-${idx}`}
+                        onClick={() => navigateToLead(lead)}
+                        onKeyDown={(e) => {
+                          if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) {
+                            e.preventDefault();
+                            navigateToLead(lead);
+                          }
+                        }}
+                        aria-label={`Open lead ${lead.name}`}
+                      >
                         <td className="py-2 pr-3 font-mono text-[11px] text-muted-foreground">
                           {(globalPage - 1) * 50 + idx + 1}
                         </td>
@@ -945,7 +1681,13 @@ export default function Dashboard() {
                         </td>
                         <td className="py-2 pr-3 text-xs max-w-[180px] truncate">
                           {lead.email ? (
-                            <a href={`mailto:${lead.email}`} className="font-mono text-primary hover:underline">{lead.email}</a>
+                            <a
+                              href={`mailto:${lead.email}`}
+                              onClick={(e) => e.stopPropagation()}
+                              className="font-mono text-primary hover:underline"
+                            >
+                              {lead.email}
+                            </a>
                           ) : (
                             <span className="text-muted-foreground/40">-</span>
                           )}
@@ -978,13 +1720,35 @@ export default function Dashboard() {
 
           {/* Pagination */}
           {globalTotal > 50 && (
-            <div className="flex items-center justify-between pt-3 border-t">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t">
               <span className="text-[11px] text-muted-foreground font-mono">
                 {(globalPage - 1) * 50 + 1}-{Math.min(globalPage * 50, globalTotal)} of {globalTotal}
               </span>
               <div className="flex gap-1">
-                <Button variant="ghost" size="sm" className="h-7 text-xs" disabled={globalPage <= 1} onClick={() => loadGlobalPage(globalPage - 1)}>Prev</Button>
-                <Button variant="ghost" size="sm" className="h-7 text-xs" disabled={globalPage * 50 >= globalTotal} onClick={() => loadGlobalPage(globalPage + 1)}>Next</Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="global-prev-btn"
+                  className="h-9 lg:h-7 text-xs"
+                  aria-label="Previous page"
+                  disabled={globalLoading || globalPage <= 1}
+                  onClick={() => loadGlobalPage(globalPage - 1)}
+                >
+                  Prev
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="global-next-btn"
+                  className="h-9 lg:h-7 text-xs"
+                  aria-label="Next page"
+                  disabled={globalLoading || globalPage * 50 >= globalTotal}
+                  onClick={() => loadGlobalPage(globalPage + 1)}
+                >
+                  {globalLoading ? <Loader2 size={12} className="animate-spin" /> : "Next"}
+                </Button>
               </div>
             </div>
           )}
@@ -993,7 +1757,16 @@ export default function Dashboard() {
 
       {/* Schedule Dialog */}
       <Dialog open={showScheduleDialog} onOpenChange={setShowScheduleDialog}>
-        <DialogContent className="max-w-sm">
+        <DialogContent
+          className="max-w-sm"
+          onCloseAutoFocus={(e) => {
+            const trigger = scheduleTriggerRef.current;
+            if (trigger) {
+              e.preventDefault();
+              trigger.focus();
+            }
+          }}
+        >
           <DialogHeader>
             <DialogTitle className="font-heading">Schedule Recurring Scrape</DialogTitle>
             <DialogDescription>
@@ -1002,17 +1775,17 @@ export default function Dashboard() {
           </DialogHeader>
           <div className="space-y-3 py-2">
             <div>
-              <label className="text-xs font-medium text-muted-foreground mb-1 block">Category</label>
-              <Input value={category} onChange={(e) => setCategory(e.target.value)} placeholder="e.g., Dentists" className="h-8 text-sm" data-testid="schedule-category-input" />
+              <label htmlFor="schedule-category-input" className="text-xs font-medium text-muted-foreground mb-1 block">Category</label>
+              <Input id="schedule-category-input" value={category} onChange={(e) => setCategory(e.target.value)} placeholder="e.g., Dentists" className="h-8 text-sm" data-testid="schedule-category-input" />
             </div>
             <div>
-              <label className="text-xs font-medium text-muted-foreground mb-1 block">Location</label>
-              <Input value={location} onChange={(e) => setLocation(e.target.value)} placeholder="e.g., Spokane, WA" className="h-8 text-sm" data-testid="schedule-location-input" />
+              <label htmlFor="schedule-location-input" className="text-xs font-medium text-muted-foreground mb-1 block">Location</label>
+              <Input id="schedule-location-input" value={location} onChange={(e) => setLocation(e.target.value)} placeholder="e.g., Spokane, WA" className="h-8 text-sm" data-testid="schedule-location-input" />
             </div>
             <div>
-              <label className="text-xs font-medium text-muted-foreground mb-1 block">Frequency</label>
+              <label htmlFor="schedule-frequency-select" className="text-xs font-medium text-muted-foreground mb-1 block">Frequency</label>
               <Select value={schedFreq} onValueChange={setSchedFreq}>
-                <SelectTrigger className="h-8 text-sm" data-testid="schedule-freq-select">
+                <SelectTrigger id="schedule-frequency-select" className="h-8 text-sm" data-testid="schedule-freq-select" aria-label="Frequency">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -1024,23 +1797,260 @@ export default function Dashboard() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowScheduleDialog(false)} className="text-sm h-8">Cancel</Button>
-            <Button onClick={createSchedule} className="text-sm h-8" data-testid="create-schedule-btn">
+            <Button type="button" variant="outline" onClick={() => setShowScheduleDialog(false)} className="text-sm h-8">Cancel</Button>
+            <Button type="button" onClick={createSchedule} className="text-sm h-8" data-testid="create-schedule-btn">
               <CalendarClock size={14} className="mr-1.5" />Create Schedule
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Error Log Dialog */}
+      <Dialog
+        open={showErrorLog}
+        onOpenChange={(open) => {
+          setShowErrorLog(open);
+          if (open) fetchErrors();
+        }}
+      >
+        <DialogContent
+          data-testid="error-log-dialog"
+          className="max-w-3xl max-h-[85vh] flex flex-col"
+          onCloseAutoFocus={(e) => {
+            const trigger = errorLogTriggerRef.current;
+            if (trigger) {
+              e.preventDefault();
+              trigger.focus();
+            }
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle className="font-heading flex items-center gap-2">
+              <Bug size={18} /> Error Log
+              <span className="text-sm font-mono font-normal text-muted-foreground">
+                ({errorLogTotal})
+              </span>
+            </DialogTitle>
+            <DialogDescription>
+              Recent scrape failures, warnings, and uncaught app errors with stage details and tracebacks. The same entries are saved to the backend error log file.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span
+              data-testid="error-log-file"
+              title={errorLogFile}
+              className="text-[11px] font-mono text-muted-foreground break-all"
+            >
+              Log file: {errorLogFile || "backend/logs/error.log"}
+            </span>
+            <Button
+              type="button"
+              data-testid="refresh-error-log-btn"
+              variant="outline"
+              size="sm"
+              onClick={() => fetchErrors()}
+              disabled={errorLogLoading}
+              className="h-7 text-xs font-body rounded-sm"
+            >
+              <RefreshCw size={12} className={`mr-1.5 ${errorLogLoading ? "animate-spin" : ""}`} />
+              Refresh
+            </Button>
+          </div>
+
+          <div className="flex-1 overflow-auto custom-scrollbar -mx-6 px-6 pb-1">
+            {errorLogLoading && errors.length === 0 ? (
+              <div className="space-y-2 py-2">
+                {[...Array(4)].map((_, i) => (
+                  <Skeleton key={i} className="h-20 w-full" />
+                ))}
+              </div>
+            ) : errorLogLoadError && errors.length === 0 ? (
+              <div
+                role="alert"
+                data-testid="error-log-dialog-error"
+                className="p-3 border border-destructive/30 bg-red-50 text-xs text-red-700 flex flex-wrap items-start justify-between gap-2"
+              >
+                <span className="flex items-start gap-2">
+                  <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                  <span>{errorLogLoadError}</span>
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => fetchErrors()}
+                  className="h-8 text-xs shrink-0"
+                >
+                  Retry
+                </Button>
+              </div>
+            ) : errors.length === 0 ? (
+              <div
+                data-testid="error-log-empty"
+                className="py-10 text-center space-y-1"
+              >
+                <p className="text-sm font-medium">No errors logged</p>
+                <p className="text-xs text-muted-foreground">
+                  Scrape failures and app errors will appear here.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {errorLogLoadError && (
+                  <div
+                    role="alert"
+                    data-testid="error-log-dialog-error"
+                    className="p-3 border border-amber-200 bg-amber-50 text-xs text-amber-800 flex flex-wrap items-start justify-between gap-2"
+                  >
+                    <span className="flex items-start gap-2">
+                      <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                      <span>{errorLogLoadError} Showing the last loaded entries.</span>
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => fetchErrors()}
+                      className="h-8 text-xs shrink-0"
+                    >
+                      Retry
+                    </Button>
+                  </div>
+                )}
+                {errors.map((entry) => {
+                  const isWarning = entry.level === "warning";
+                  const isExpanded = expandedErrorId === entry.id;
+                  const contextKeys = Object.keys(entry.context || {});
+                  return (
+                    <div
+                      key={entry.id}
+                      data-testid={`error-log-entry-${entry.id}`}
+                      className="border rounded-sm overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setExpandedErrorId(isExpanded ? null : entry.id)}
+                        aria-expanded={isExpanded}
+                        className="w-full text-left p-2.5 hover:bg-secondary/40 transition-colors flex items-start gap-2.5"
+                      >
+                        <Bug
+                          size={14}
+                          className={`shrink-0 mt-0.5 ${isWarning ? "text-amber-600" : "text-red-600"}`}
+                        />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`text-[10px] font-mono font-semibold uppercase px-1.5 py-0.5 border ${
+                                isWarning
+                                  ? "text-amber-700 bg-amber-50 border-amber-200"
+                                  : "text-red-700 bg-red-50 border-red-200"
+                              }`}
+                            >
+                              {entry.level || "error"}
+                            </span>
+                            <span className="text-[11px] font-mono text-muted-foreground">
+                              {formatLogTimestamp(entry.timestamp)}
+                            </span>
+                            <span className="text-[10px] font-mono text-muted-foreground">
+                              {entry.source || "app"}
+                              {entry.stage ? ` / ${entry.stage}` : ""}
+                            </span>
+                          </div>
+                          <div className="text-xs font-mono mt-1.5 break-words whitespace-pre-wrap">
+                            {entry.message}
+                          </div>
+                          {(entry.category || entry.location) && (
+                            <div className="text-[11px] text-muted-foreground mt-1">
+                              {entry.category || "Unknown category"}
+                              {entry.location ? ` in ${entry.location}` : ""}
+                            </div>
+                          )}
+                        </div>
+                        {isExpanded ? (
+                          <ChevronUp size={14} className="shrink-0 mt-0.5 text-muted-foreground" />
+                        ) : (
+                          <ChevronDown size={14} className="shrink-0 mt-0.5 text-muted-foreground" />
+                        )}
+                      </button>
+                      {isExpanded && (
+                        <div className="border-t px-3 py-2.5 bg-muted/30 text-[11px] font-mono space-y-2">
+                          {entry.job_id && (
+                            <div>
+                              <span className="text-muted-foreground">Job ID: </span>
+                              <span data-testid="error-log-job-id">{entry.job_id}</span>
+                            </div>
+                          )}
+                          {entry.error_type && (
+                            <div>
+                              <span className="text-muted-foreground">Error type: </span>
+                              <span>{entry.error_type}</span>
+                            </div>
+                          )}
+                          {contextKeys.length > 0 && (
+                            <div>
+                              <div className="text-muted-foreground">Context</div>
+                              <pre className="mt-1 whitespace-pre-wrap break-all bg-background border p-2 max-h-40 overflow-auto">
+                                {JSON.stringify(entry.context, null, 2)}
+                              </pre>
+                            </div>
+                          )}
+                          {entry.traceback ? (
+                            <div>
+                              <div className="text-muted-foreground">Traceback</div>
+                              <pre
+                                data-testid="error-log-traceback"
+                                className="mt-1 whitespace-pre-wrap break-all bg-background border p-2 max-h-64 overflow-auto"
+                              >
+                                {entry.traceback}
+                              </pre>
+                            </div>
+                          ) : (
+                            <div className="text-muted-foreground">
+                              No traceback was captured for this entry.
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </DialogContent>
       </Dialog>
     </TooltipProvider>
   );
 }
 
+function formatLogTimestamp(value) {
+  if (!value) return "-";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString();
+}
+
 function KpiCard({ label, value, icon, testId, mono, onClick }) {
+  const interaction = onClick
+    ? {
+        role: "button",
+        tabIndex: 0,
+        "aria-label": `${label}: ${value}`,
+        onClick,
+        onKeyDown: (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onClick(e);
+          }
+        },
+      }
+    : {};
   return (
     <div
-      className={`px-4 py-3 flex items-center gap-3 ${onClick ? "cursor-pointer hover:bg-secondary/50 transition-colors" : ""}`}
+      className={`px-4 py-3 flex items-center gap-3 ${onClick ? "cursor-pointer hover:bg-secondary/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary" : ""}`}
       data-testid={testId}
-      onClick={onClick}
+      {...interaction}
     >
       <div className="text-muted-foreground">{icon}</div>
       <div>
@@ -1067,9 +2077,9 @@ function EmptyState() {
         <div className="mx-auto w-12 h-12 border-2 border-dashed border-border flex items-center justify-center">
           <Globe size={20} className="text-muted-foreground" />
         </div>
-        <h3 className="font-heading text-base font-semibold">
+        <h2 className="font-heading text-base font-semibold">
           No job selected
-        </h3>
+        </h2>
         <p className="text-sm text-muted-foreground font-body">
           Enter a business category and location in the sidebar, then hit
           &quot;Start Scrape&quot; to find leads from Google Maps.

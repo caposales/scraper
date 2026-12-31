@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 
@@ -35,6 +36,10 @@ def loop():
     yield event_loop
     event_loop.close()
     server.motor_client.close()
+    # Other test modules share the imported server module; leave it with a fresh
+    # client so they are not bound to this closed event loop.
+    server.motor_client = AsyncIOMotorClient(MONGO_URL)
+    server.db = server.motor_client[TEST_DB]
 
 
 @pytest.fixture(autouse=True)
