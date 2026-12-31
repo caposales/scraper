@@ -20,6 +20,7 @@ import {
   Search, MapPin, Download, Mail, Trash2, Globe, Loader2, AlertCircle,
   Users, AtSign, Target, Menu, X, ChevronRight, MessageSquareWarning,
   BarChart3, Plus, Clock, CalendarClock, Pause, Play, Phone, Sparkles, UserSearch,
+  Bug, RefreshCw, ChevronDown, ChevronUp,
 } from "lucide-react";
 import LeadTable from "@/components/LeadTable";
 
@@ -64,6 +65,15 @@ export default function Dashboard() {
   const [batchMode, setBatchMode] = useState(false);
   const [locations, setLocations] = useState([""]);
 
+  // Error log
+  const [showErrorLog, setShowErrorLog] = useState(false);
+  const [errors, setErrors] = useState([]);
+  const [errorLogTotal, setErrorLogTotal] = useState(0);
+  const [errorLogFile, setErrorLogFile] = useState("");
+  const [errorLogLoading, setErrorLogLoading] = useState(false);
+  const [errorLogLoadError, setErrorLogLoadError] = useState(null);
+  const [expandedErrorId, setExpandedErrorId] = useState(null);
+
   // Global leads view (KPI click)
   const [globalView, setGlobalView] = useState(null); // "all" | "emails" | "phones" | null
   const [globalLeads, setGlobalLeads] = useState([]);
@@ -90,6 +100,26 @@ export default function Dashboard() {
     }
   }, []);
 
+  const fetchErrors = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) setErrorLogLoading(true);
+    try {
+      const res = await axios.get(`${API}/errors?limit=100`);
+      setErrors(res.data.errors || []);
+      setErrorLogTotal(res.data.total || 0);
+      setErrorLogFile(res.data.log_file || "");
+      setErrorLogLoadError(null);
+    } catch (e) {
+      console.error("Failed to fetch error log", e);
+      if (!silent) {
+        setErrorLogLoadError(
+          e.response?.data?.detail || "Could not load the error log"
+        );
+      }
+    } finally {
+      if (!silent) setErrorLogLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     const checkConfig = async () => {
       try {
@@ -104,6 +134,45 @@ export default function Dashboard() {
     fetchStats();
     fetchSchedules();
   }, [fetchJobs, fetchStats]);
+
+  useEffect(() => {
+    fetchErrors({ silent: true });
+    const interval = setInterval(() => fetchErrors({ silent: true }), 15000);
+    return () => clearInterval(interval);
+  }, [fetchErrors]);
+
+  // Report uncaught browser errors to the backend log so UI failures are visible too.
+  useEffect(() => {
+    const report = (message, stack, source) => {
+      if (!message) return;
+      const text = String(message);
+      if (/ResizeObserver loop|PerformanceServerTiming/i.test(text)) return;
+      axios.post(`${API}/errors/client`, {
+        message: text.slice(0, 2000),
+        stack: stack ? String(stack).slice(0, 8000) : null,
+        source,
+        context: { url: window.location.href },
+      }).catch(() => {});
+    };
+    const onError = (event) => {
+      report(event.message, event.error?.stack, "window.error");
+    };
+    const onUnhandledRejection = (event) => {
+      const reason = event.reason;
+      report(
+        reason?.message || String(reason || "Unhandled promise rejection"),
+        reason?.stack,
+        "unhandledrejection"
+      );
+    };
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    return () => {
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onUnhandledRejection);
+    };
+  }, []);
+
 
   const fetchSchedules = async () => {
     try {
@@ -392,13 +461,40 @@ export default function Dashboard() {
           } fixed lg:relative lg:translate-x-0 z-40 w-[320px] h-screen border-r bg-background flex flex-col transition-transform duration-150`}
         >
           {/* Logo */}
-          <div className="p-4 border-b">
-            <h1 className="font-heading text-xl font-extrabold tracking-tight text-foreground">
-              LEADHUNTER
-            </h1>
-            <p className="text-xs text-muted-foreground font-body mt-0.5">
-              Google Maps Lead Scraper
-            </p>
+          <div className="p-4 border-b flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <h1 className="font-heading text-xl font-extrabold tracking-tight text-foreground">
+                LEADHUNTER
+              </h1>
+              <p className="text-xs text-muted-foreground font-body mt-0.5">
+                Google Maps Lead Scraper
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="open-error-log-btn"
+              onClick={() => {
+                setShowErrorLog(true);
+                fetchErrors();
+              }}
+              title="View application error log"
+              className={`mt-0.5 shrink-0 inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wide border px-2 py-1.5 transition-colors ${
+                errorLogTotal > 0
+                  ? "border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                  : "text-muted-foreground hover:bg-secondary hover:text-foreground"
+              }`}
+            >
+              <Bug size={12} />
+              Error Log
+              {errorLogTotal > 0 && (
+                <span
+                  data-testid="error-log-count"
+                  className="inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[9px] leading-none"
+                >
+                  {errorLogTotal > 99 ? "99+" : errorLogTotal}
+                </span>
+              )}
+            </button>
           </div>
 
           {/* Search Form */}
@@ -860,9 +956,32 @@ export default function Dashboard() {
 
               {/* Error message */}
               {selectedJob.status === "error" && selectedJob.error_message && (
-                <div className="mx-4 mt-2 p-2.5 border border-destructive/30 bg-red-50 text-xs text-red-700 flex items-start gap-2">
+                <div
+                  data-testid="job-error-banner"
+                  className="mx-4 mt-2 p-2.5 border border-destructive/30 bg-red-50 text-xs text-red-700 flex items-start gap-2"
+                >
                   <AlertCircle size={14} className="shrink-0 mt-0.5" />
-                  <span className="font-mono">{selectedJob.error_message}</span>
+                  <div className="flex-1 min-w-0">
+                    {selectedJob.failed_stage && (
+                      <div className="text-[10px] font-mono uppercase tracking-wide text-red-600/80 mb-1">
+                        Failed during: {selectedJob.failed_stage}
+                      </div>
+                    )}
+                    <div className="font-mono whitespace-pre-wrap break-words">
+                      {selectedJob.error_message}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="job-error-log-btn"
+                      onClick={() => {
+                        setShowErrorLog(true);
+                        fetchErrors();
+                      }}
+                      className="mt-1.5 inline-flex items-center gap-1 underline underline-offset-2 hover:text-red-900"
+                    >
+                      <Bug size={11} /> Open Error Log
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -1031,8 +1150,187 @@ export default function Dashboard() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Error Log Dialog */}
+      <Dialog
+        open={showErrorLog}
+        onOpenChange={(open) => {
+          setShowErrorLog(open);
+          if (open) fetchErrors();
+        }}
+      >
+        <DialogContent
+          data-testid="error-log-dialog"
+          className="max-w-3xl max-h-[85vh] flex flex-col"
+        >
+          <DialogHeader>
+            <DialogTitle className="font-heading flex items-center gap-2">
+              <Bug size={18} /> Error Log
+              <span className="text-sm font-mono font-normal text-muted-foreground">
+                ({errorLogTotal})
+              </span>
+            </DialogTitle>
+            <DialogDescription>
+              Recent scrape failures, warnings, and uncaught app errors with stage details and tracebacks. The same entries are saved to the backend error log file.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span
+              data-testid="error-log-file"
+              title={errorLogFile}
+              className="text-[11px] font-mono text-muted-foreground break-all"
+            >
+              Log file: {errorLogFile || "backend/logs/error.log"}
+            </span>
+            <Button
+              data-testid="refresh-error-log-btn"
+              variant="outline"
+              size="sm"
+              onClick={() => fetchErrors()}
+              disabled={errorLogLoading}
+              className="h-7 text-xs font-body rounded-sm"
+            >
+              <RefreshCw size={12} className={`mr-1.5 ${errorLogLoading ? "animate-spin" : ""}`} />
+              Refresh
+            </Button>
+          </div>
+
+          <div className="flex-1 overflow-auto custom-scrollbar -mx-6 px-6 pb-1">
+            {errorLogLoading && errors.length === 0 ? (
+              <div className="space-y-2 py-2">
+                {[...Array(4)].map((_, i) => (
+                  <Skeleton key={i} className="h-20 w-full" />
+                ))}
+              </div>
+            ) : errorLogLoadError ? (
+              <div className="p-3 border border-destructive/30 bg-red-50 text-xs text-red-700 flex items-start gap-2">
+                <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                <span>{errorLogLoadError}</span>
+              </div>
+            ) : errors.length === 0 ? (
+              <div
+                data-testid="error-log-empty"
+                className="py-10 text-center space-y-1"
+              >
+                <p className="text-sm font-medium">No errors logged</p>
+                <p className="text-xs text-muted-foreground">
+                  Scrape failures and app errors will appear here.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {errors.map((entry) => {
+                  const isWarning = entry.level === "warning";
+                  const isExpanded = expandedErrorId === entry.id;
+                  const contextKeys = Object.keys(entry.context || {});
+                  return (
+                    <div
+                      key={entry.id}
+                      data-testid={`error-log-entry-${entry.id}`}
+                      className="border rounded-sm overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setExpandedErrorId(isExpanded ? null : entry.id)}
+                        aria-expanded={isExpanded}
+                        className="w-full text-left p-2.5 hover:bg-secondary/40 transition-colors flex items-start gap-2.5"
+                      >
+                        <Bug
+                          size={14}
+                          className={`shrink-0 mt-0.5 ${isWarning ? "text-amber-600" : "text-red-600"}`}
+                        />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`text-[10px] font-mono font-semibold uppercase px-1.5 py-0.5 border ${
+                                isWarning
+                                  ? "text-amber-700 bg-amber-50 border-amber-200"
+                                  : "text-red-700 bg-red-50 border-red-200"
+                              }`}
+                            >
+                              {entry.level || "error"}
+                            </span>
+                            <span className="text-[11px] font-mono text-muted-foreground">
+                              {formatLogTimestamp(entry.timestamp)}
+                            </span>
+                            <span className="text-[10px] font-mono text-muted-foreground">
+                              {entry.source || "app"}
+                              {entry.stage ? ` / ${entry.stage}` : ""}
+                            </span>
+                          </div>
+                          <div className="text-xs font-mono mt-1.5 break-words whitespace-pre-wrap">
+                            {entry.message}
+                          </div>
+                          {(entry.category || entry.location) && (
+                            <div className="text-[11px] text-muted-foreground mt-1">
+                              {entry.category || "Unknown category"}
+                              {entry.location ? ` in ${entry.location}` : ""}
+                            </div>
+                          )}
+                        </div>
+                        {isExpanded ? (
+                          <ChevronUp size={14} className="shrink-0 mt-0.5 text-muted-foreground" />
+                        ) : (
+                          <ChevronDown size={14} className="shrink-0 mt-0.5 text-muted-foreground" />
+                        )}
+                      </button>
+                      {isExpanded && (
+                        <div className="border-t px-3 py-2.5 bg-muted/30 text-[11px] font-mono space-y-2">
+                          {entry.job_id && (
+                            <div>
+                              <span className="text-muted-foreground">Job ID: </span>
+                              <span data-testid="error-log-job-id">{entry.job_id}</span>
+                            </div>
+                          )}
+                          {entry.error_type && (
+                            <div>
+                              <span className="text-muted-foreground">Error type: </span>
+                              <span>{entry.error_type}</span>
+                            </div>
+                          )}
+                          {contextKeys.length > 0 && (
+                            <div>
+                              <div className="text-muted-foreground">Context</div>
+                              <pre className="mt-1 whitespace-pre-wrap break-all bg-background border p-2 max-h-40 overflow-auto">
+                                {JSON.stringify(entry.context, null, 2)}
+                              </pre>
+                            </div>
+                          )}
+                          {entry.traceback ? (
+                            <div>
+                              <div className="text-muted-foreground">Traceback</div>
+                              <pre
+                                data-testid="error-log-traceback"
+                                className="mt-1 whitespace-pre-wrap break-all bg-background border p-2 max-h-64 overflow-auto"
+                              >
+                                {entry.traceback}
+                              </pre>
+                            </div>
+                          ) : (
+                            <div className="text-muted-foreground">
+                              No traceback was captured for this entry.
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
     </TooltipProvider>
   );
+}
+
+function formatLogTimestamp(value) {
+  if (!value) return "-";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString();
 }
 
 function KpiCard({ label, value, icon, testId, mono, onClick }) {

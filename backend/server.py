@@ -1,5 +1,5 @@
 from fastapi import FastAPI, APIRouter, BackgroundTasks, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from starlette.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -13,11 +13,13 @@ from playwright.async_api import async_playwright
 import os
 import uuid
 import logging
+from logging.handlers import RotatingFileHandler
 import re
 import io
 import csv
 import tempfile
 import time
+import traceback
 import httpx
 import asyncio
 import json
@@ -45,6 +47,131 @@ api_router = APIRouter(prefix="/api")
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+ERROR_LOG_FILE = Path(
+    os.environ.get('LEADHUNTER_ERROR_LOG_FILE') or (ROOT_DIR / 'logs' / 'error.log')
+)
+ERROR_LOG_MAX_BYTES = 2 * 1024 * 1024
+ERROR_LOG_BACKUP_COUNT = 3
+
+
+def configure_error_logging(log_path=None):
+    """Attach a rotating WARNING/ERROR file handler to the application logger."""
+    path = Path(log_path) if log_path else ERROR_LOG_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = os.path.normcase(str(path.resolve()))
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers:
+        if isinstance(handler, RotatingFileHandler):
+            existing = os.path.normcase(getattr(handler, 'baseFilename', ''))
+            if existing == target:
+                return path
+
+    handler = RotatingFileHandler(
+        str(path),
+        maxBytes=ERROR_LOG_MAX_BYTES,
+        backupCount=ERROR_LOG_BACKUP_COUNT,
+        encoding='utf-8',
+    )
+    handler.setLevel(logging.WARNING)
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s %(message)s'))
+    root_logger.addHandler(handler)
+    return path
+
+
+if os.environ.get('LEADHUNTER_DISABLE_ERROR_LOG') != '1':
+    configure_error_logging()
+
+
+def _truncate_log_text(value, limit=12000):
+    text = '' if value is None else str(value)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + '\n...[truncated]'
+
+
+async def record_error(
+    source,
+    message,
+    *,
+    level='error',
+    stage=None,
+    error=None,
+    error_type=None,
+    traceback_text=None,
+    job_id=None,
+    category=None,
+    location=None,
+    context=None,
+):
+    """Persist an error for the in-app log and write it to the rotating file."""
+    if error is not None:
+        if error_type is None:
+            error_type = type(error).__name__
+        if traceback_text is None:
+            traceback_text = ''.join(
+                traceback.format_exception(type(error), error, error.__traceback__)
+            )
+
+    entry = {
+        'id': str(uuid.uuid4()),
+        'timestamp': datetime.now(timezone.utc).isoformat(),
+        'level': 'warning' if level == 'warning' else 'error',
+        'source': source,
+        'stage': stage or '',
+        'message': _truncate_log_text(message, 4000),
+        'error_type': error_type or '',
+        'traceback': _truncate_log_text(traceback_text) if traceback_text else None,
+        'job_id': job_id,
+        'category': category,
+        'location': location,
+        'context': dict(context or {}),
+    }
+
+    parts = [f'[{entry["source"]}]']
+    if entry['stage']:
+        parts.append(f'stage={entry["stage"]}')
+    if job_id:
+        parts.append(f'job={job_id}')
+    if category or location:
+        parts.append(f'target="{category or ""}" in "{location or ""}"')
+    if entry['error_type']:
+        parts.append(f'{entry["error_type"]}:')
+    parts.append(entry['message'])
+    if entry['traceback']:
+        parts.append('\n' + entry['traceback'])
+    log_method = logger.warning if entry['level'] == 'warning' else logger.error
+    log_method(' '.join(parts))
+
+    try:
+        await asyncio.wait_for(db.error_logs.insert_one(dict(entry)), timeout=3)
+    except Exception as persist_error:
+        logger.error(f'Could not persist error log entry to MongoDB: {persist_error}')
+    return entry
+
+
+async def record_job_error(
+    job_id,
+    category,
+    location,
+    stage,
+    error,
+    *,
+    source='scrape',
+    level='error',
+    context=None,
+):
+    return await record_error(
+        source,
+        str(error) or type(error).__name__,
+        level=level,
+        stage=stage,
+        error=error,
+        job_id=job_id,
+        category=category,
+        location=location,
+        context=context,
+    )
 
 
 def configure_playwright_temp_dir(temp_root=None):
@@ -189,6 +316,13 @@ class OutreachEmailRequest(BaseModel):
 
 class InvestigateRequest(BaseModel):
     lead_ids: list  # list of lead IDs to investigate
+
+
+class ClientErrorRequest(BaseModel):
+    message: str
+    stack: Optional[str] = None
+    source: Optional[str] = None
+    context: Optional[dict] = None
 
 
 # --- Pain Point Detection ---
@@ -502,6 +636,81 @@ async def dismiss_consent(page):
                 return
         except Exception:
             continue
+
+
+GOOGLE_MAPS_NAV_ATTEMPTS = 3
+GOOGLE_MAPS_NAV_TIMEOUT_MS = 30000
+GOOGLE_MAPS_READY_TIMEOUT_MS = 15000
+
+
+async def load_maps_search(
+    page,
+    search_url,
+    max_attempts=GOOGLE_MAPS_NAV_ATTEMPTS,
+    timeout_ms=GOOGLE_MAPS_NAV_TIMEOUT_MS,
+    ready_timeout_ms=GOOGLE_MAPS_READY_TIMEOUT_MS,
+    backoff_ms=2000,
+):
+    """Open a Google Maps search, retrying slow or failed page loads.
+
+    Google Maps occasionally takes longer than a single navigation timeout or
+    returns a transient error page. Retry the search URL with a longer timeout
+    and verify that either the results feed or a single place heading rendered
+    before handing the page back to the scraper.
+    """
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        started = time.monotonic()
+        try:
+            response = await page.goto(
+                search_url, wait_until='domcontentloaded', timeout=timeout_ms
+            )
+            status = getattr(response, 'status', None)
+            if status is not None and status >= 400:
+                raise RuntimeError(f"Google Maps returned HTTP {status}")
+
+            await dismiss_consent(page)
+
+            try:
+                await page.wait_for_selector(
+                    '[role="feed"], h1', timeout=ready_timeout_ms
+                )
+            except Exception as ready_error:
+                snippet = ''
+                try:
+                    snippet = (await page.locator('body').inner_text()).strip()[:200]
+                except Exception:
+                    pass
+                detail = f"Google Maps did not render search results: {ready_error}"
+                if snippet:
+                    detail += f" (page starts with: {snippet!r})"
+                raise RuntimeError(detail) from ready_error
+
+            has_feed = await page.query_selector('[role="feed"]') is not None
+            elapsed = time.monotonic() - started
+            logger.info(
+                f"Google Maps search loaded on attempt {attempt} in {elapsed:.1f}s "
+                f"(feed={has_feed}): {search_url}"
+            )
+            return {
+                'attempts': attempt,
+                'has_feed': has_feed,
+                'elapsed_seconds': round(elapsed, 2),
+            }
+        except Exception as e:
+            last_error = e
+            elapsed = time.monotonic() - started
+            logger.warning(
+                f"Google Maps search attempt {attempt}/{max_attempts} failed after "
+                f"{elapsed:.1f}s: {type(e).__name__}: {e}"
+            )
+            if attempt < max_attempts:
+                await page.wait_for_timeout(backoff_ms * attempt)
+
+    raise RuntimeError(
+        f"Google Maps search failed after {max_attempts} attempts "
+        f"({type(last_error).__name__}): {last_error}"
+    ) from last_error
 
 
 async def scroll_feed(page, max_scrolls=12):
@@ -828,6 +1037,45 @@ async def enrich_lead_from_google_search(page, name, location):
         logger.warning(f"Enrichment search failed for {name}: {e}")
 
     return enriched
+
+
+async def extract_listing_result(page, listing, location):
+    """Load a listing's detail page and optionally enrich missing contact info.
+
+    Enrichment is best-effort: a failed secondary Google search should not
+    discard details that were already read successfully from the place page.
+    """
+    details = await load_place_details(page, listing)
+    result = {
+        'name': details.get('name') or listing.get('name', 'Unknown'),
+        'address': details.get('address', ''),
+        'phone': details.get('phone', ''),
+        'website': details.get('website', ''),
+        'rating': details.get('rating'),
+        'review_count': details.get('review_count'),
+        'place_url': listing.get('href', ''),
+    }
+
+    if not result['phone'] or not result['website']:
+        try:
+            enriched = await enrich_lead_from_google_search(
+                page, result['name'], location
+            )
+        except Exception as enrich_error:
+            logger.warning(
+                f"Enrichment failed for '{result['name']}': {enrich_error}"
+            )
+            enriched = {}
+        if not result['phone'] and enriched.get('phone'):
+            result['phone'] = enriched['phone']
+        if not result['website'] and enriched.get('website'):
+            result['website'] = enriched['website']
+        if not result['rating'] and enriched.get('rating'):
+            result['rating'] = enriched['rating']
+        if not result['review_count'] and enriched.get('review_count'):
+            result['review_count'] = enriched['review_count']
+
+    return result
 
 
 # ========================================================
@@ -1239,14 +1487,13 @@ async def run_owner_investigation(job_id: str, lead_ids: list = None):
 
 # --- Main Scrape Job ---
 async def run_scrape_job(job_id: str, category: str, location: str):
+    stage = "initialize"
+    search_url = f"https://www.google.com/maps/search/{quote(f'{category} in {location}')}"
     try:
         await db.scrape_jobs.update_one(
             {"id": job_id},
             {"$set": {"status": "scraping", "progress": 5}}
         )
-
-        query = f"{category} in {location}"
-        search_url = f"https://www.google.com/maps/search/{quote(query)}"
 
         results = []
 
@@ -1260,32 +1507,16 @@ async def run_scrape_job(job_id: str, category: str, location: str):
             page = await context.new_page()
             page.set_default_timeout(15000)
 
+            stage = "navigate_maps"
             logger.info(f"Navigating to Google Maps: {search_url}")
-            await page.goto(search_url, wait_until='domcontentloaded')
-            await page.wait_for_timeout(3000)
-
-            # Dismiss consent
-            await dismiss_consent(page)
+            search = await load_maps_search(page, search_url)
 
             await db.scrape_jobs.update_one(
                 {"id": job_id}, {"$set": {"progress": 10}}
             )
 
-            # Wait for feed
-            try:
-                await page.wait_for_selector('[role="feed"]', timeout=15000)
-            except Exception:
-                logger.warning("Feed not found, checking for results...")
-                # Check if Google shows no results or a single place
-                h1 = await page.query_selector('h1')
-                if h1:
-                    # Might be a single place page - extract it
-                    details = await extract_place_details(page)
-                    if details.get('name'):
-                        results.append(details)
-
-            if not results:
-                # Scroll to load more results
+            if search["has_feed"]:
+                stage = "collect_feed"
                 scrolls_done = await scroll_feed(page, max_scrolls=12)
                 logger.info(f"Completed {scrolls_done} feed scroll passes")
 
@@ -1293,7 +1524,7 @@ async def run_scrape_job(job_id: str, category: str, location: str):
                     {"id": job_id}, {"$set": {"progress": 25}}
                 )
 
-                # Extract feed listings
+                stage = "extract_listings"
                 listings = await extract_feed_listings(page)
                 raw_listing_count = len(listings)
                 listings = dedupe_feed_listings(listings)
@@ -1303,39 +1534,34 @@ async def run_scrape_job(job_id: str, category: str, location: str):
                 )
 
                 total = len(listings)
+                if total == 0:
+                    raise RuntimeError(
+                        "Google Maps loaded the results feed but no listings were extracted"
+                    )
 
                 # Visit each listing for full details
+                stage = "load_details"
                 for idx, listing in enumerate(listings):
                     try:
-                        details = await load_place_details(page, listing)
-
-                        result = {
-                            'name': details.get('name') or listing.get('name', 'Unknown'),
-                            'address': details.get('address', ''),
-                            'phone': details.get('phone', ''),
-                            'website': details.get('website', ''),
-                            'rating': details.get('rating'),
-                            'review_count': details.get('review_count'),
-                            'place_url': listing['href'],
-                        }
-
-                        # Enrich from Google Search if missing key data
-                        if not result['phone'] or not result['website']:
-                            enriched = await enrich_lead_from_google_search(
-                                page, result['name'], location
-                            )
-                            if not result['phone'] and enriched.get('phone'):
-                                result['phone'] = enriched['phone']
-                            if not result['website'] and enriched.get('website'):
-                                result['website'] = enriched['website']
-                            if not result['rating'] and enriched.get('rating'):
-                                result['rating'] = enriched['rating']
-                            if not result['review_count'] and enriched.get('review_count'):
-                                result['review_count'] = enriched['review_count']
-
+                        result = await extract_listing_result(page, listing, location)
                         results.append(result)
                     except Exception as e:
-                        logger.warning(f"Failed listing {idx}: {e}")
+                        await record_error(
+                            "scrape",
+                            f"Could not load details for listing {idx + 1}/{total} "
+                            f"'{listing.get('name', '') or listing.get('href', '')}': {e}",
+                            level="warning",
+                            stage="load_place_details",
+                            error=e,
+                            job_id=job_id,
+                            category=category,
+                            location=location,
+                            context={
+                                "listing_index": idx + 1,
+                                "listing_name": listing.get('name', ''),
+                                "place_url": listing.get('href', ''),
+                            },
+                        )
                         results.append({
                             'name': listing.get('name', 'Unknown'),
                             'address': '', 'phone': '', 'website': '',
@@ -1347,9 +1573,20 @@ async def run_scrape_job(job_id: str, category: str, location: str):
                     await db.scrape_jobs.update_one(
                         {"id": job_id}, {"$set": {"progress": min(progress, 95)}}
                     )
+            else:
+                # A single place can open directly instead of showing a feed.
+                stage = "read_single_place"
+                details = await wait_for_place_details(page)
+                if not details.get('name'):
+                    raise RuntimeError(
+                        "Google Maps opened a single place page but no place details loaded"
+                    )
+                details['place_url'] = page.url
+                results.append(details)
 
             await browser.close()
 
+        stage = "save_leads"
         results = dedupe_scrape_results(results)
 
         # Save leads to DB with duplicate detection
@@ -1396,10 +1633,29 @@ async def run_scrape_job(job_id: str, category: str, location: str):
         logger.info(f"Scrape job {job_id} done: {len(leads)} leads")
 
     except Exception as e:
-        logger.error(f"Scrape job {job_id} failed: {e}")
+        error_id = None
+        try:
+            error_entry = await record_job_error(
+                job_id,
+                category,
+                location,
+                stage,
+                e,
+                context={"search_url": search_url},
+            )
+            error_id = error_entry.get("id")
+        except Exception as record_exc:
+            logger.error(f"Could not record scrape failure for {job_id}: {record_exc}")
+
         await db.scrape_jobs.update_one(
             {"id": job_id},
-            {"$set": {"status": "error", "error_message": str(e), "progress": 0}}
+            {"$set": {
+                "status": "error",
+                "error_message": str(e),
+                "progress": 0,
+                "failed_stage": stage,
+                "error_log_id": error_id,
+            }}
         )
 
 
@@ -1895,6 +2151,71 @@ async def get_config():
     }
 
 
+@api_router.get("/errors")
+async def get_error_log(limit: int = 50):
+    """Return the most recent application errors for the in-app log viewer."""
+    limit = max(1, min(limit, 200))
+    errors = (
+        await db.error_logs.find({}, {"_id": 0})
+        .sort("timestamp", -1)
+        .limit(limit)
+        .to_list(limit)
+    )
+    total = await db.error_logs.count_documents({})
+    return {
+        "errors": errors,
+        "total": total,
+        "log_file": str(ERROR_LOG_FILE),
+    }
+
+
+@api_router.post("/errors/client")
+async def report_client_error(req: ClientErrorRequest):
+    """Record an uncaught frontend error in the same persistent error log."""
+    await record_error(
+        "frontend",
+        req.message,
+        stage=req.source or "ui",
+        error_type="ClientError",
+        traceback_text=req.stack,
+        context=req.context,
+    )
+    return {"status": "logged"}
+
+
+async def backfill_job_errors():
+    """Make failed jobs created before error logging existed visible in the log."""
+    failed_jobs = await db.scrape_jobs.find(
+        {"status": "error", "error_message": {"$nin": [None, ""]}}, {"_id": 0}
+    ).sort("created_at", 1).to_list(200)
+    added = 0
+    for job in failed_jobs:
+        exists = await db.error_logs.find_one({
+            "job_id": job.get("id"),
+            "source": {"$in": ["scrape", "batch_scrape"]},
+        })
+        if exists:
+            continue
+        await db.error_logs.insert_one({
+            "id": str(uuid.uuid4()),
+            "timestamp": job.get("created_at") or datetime.now(timezone.utc).isoformat(),
+            "level": "error",
+            "source": "batch_scrape" if job.get("batch") else "scrape",
+            "stage": "unknown",
+            "message": _truncate_log_text(job.get("error_message", ""), 4000),
+            "error_type": "",
+            "traceback": None,
+            "job_id": job.get("id"),
+            "category": job.get("category", ""),
+            "location": job.get("location", ""),
+            "context": {"backfilled_from_job": True},
+        })
+        added += 1
+    if added:
+        logger.warning(f"Backfilled {added} pre-existing failed scrape job(s) into the error log")
+    return added
+
+
 @api_router.post("/scrape")
 async def start_scrape(req: ScrapeRequest, background_tasks: BackgroundTasks):
     job_id = str(uuid.uuid4())
@@ -2365,12 +2686,16 @@ async def get_all_leads(filter_type: str = "all", page: int = 1, per_page: int =
 
 async def run_batch_scrape(job_id: str, category: str, locations: list):
     """Run scrape for same category across multiple locations sequentially."""
+    stage = "initialize"
+    current_location = ""
     try:
         total_locations = len(locations)
         all_leads = []
         seen_batch_identities = set()
 
         for loc_idx, location in enumerate(locations):
+            current_location = location
+            stage = "start_location"
             loc_label = f"[{loc_idx + 1}/{total_locations}] {location}"
             await db.scrape_jobs.update_one(
                 {"id": job_id},
@@ -2393,54 +2718,44 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
                     page = await context.new_page()
                     page.set_default_timeout(15000)
 
-                    await page.goto(search_url, wait_until='domcontentloaded')
-                    await page.wait_for_timeout(3000)
-                    await dismiss_consent(page)
+                    stage = "navigate_maps"
+                    search = await load_maps_search(page, search_url)
 
-                    try:
-                        await page.wait_for_selector('[role="feed"]', timeout=15000)
-                    except Exception:
-                        h1 = await page.query_selector('h1')
-                        if h1:
-                            details = await extract_place_details(page)
-                            if details.get('name'):
-                                details['place_url'] = page.url
-                                results.append(details)
-
-                    if not results:
+                    if search["has_feed"]:
+                        stage = "collect_feed"
                         scrolls_done = await scroll_feed(page, max_scrolls=12)
                         logger.info(f"Completed {scrolls_done} feed scroll passes for {location}")
                         listings = dedupe_feed_listings(await extract_feed_listings(page))
+                        if not listings:
+                            raise RuntimeError(
+                                "Google Maps loaded the results feed but no listings were extracted"
+                            )
 
+                        stage = "load_details"
                         for idx, listing in enumerate(listings):
                             try:
-                                details = await load_place_details(page, listing)
-
-                                result = {
-                                    'name': details.get('name') or listing.get('name', 'Unknown'),
-                                    'address': details.get('address', ''),
-                                    'phone': details.get('phone', ''),
-                                    'website': details.get('website', ''),
-                                    'rating': details.get('rating'),
-                                    'review_count': details.get('review_count'),
-                                    'place_url': listing['href'],
-                                }
-
-                                if not result['phone'] or not result['website']:
-                                    enriched = await enrich_lead_from_google_search(
-                                        page, result['name'], location
-                                    )
-                                    if not result['phone'] and enriched.get('phone'):
-                                        result['phone'] = enriched['phone']
-                                    if not result['website'] and enriched.get('website'):
-                                        result['website'] = enriched['website']
-                                    if not result['rating'] and enriched.get('rating'):
-                                        result['rating'] = enriched['rating']
-                                    if not result['review_count'] and enriched.get('review_count'):
-                                        result['review_count'] = enriched['review_count']
-
+                                result = await extract_listing_result(page, listing, location)
                                 results.append(result)
-                            except Exception:
+                            except Exception as e:
+                                await record_error(
+                                    "batch_scrape",
+                                    f"Could not load details for listing {idx + 1}/{len(listings)} "
+                                    f"'{listing.get('name', '') or listing.get('href', '')}' "
+                                    f"in {location}: {e}",
+                                    level="warning",
+                                    stage="load_place_details",
+                                    error=e,
+                                    job_id=job_id,
+                                    category=category,
+                                    location=location,
+                                    context={
+                                        "listing_index": idx + 1,
+                                        "listing_name": listing.get('name', ''),
+                                        "place_url": listing.get('href', ''),
+                                        "location_index": loc_idx + 1,
+                                        "total_locations": total_locations,
+                                    },
+                                )
                                 results.append({
                                     'name': listing.get('name', 'Unknown'),
                                     'address': '', 'phone': '', 'website': '',
@@ -2452,15 +2767,38 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
                             await db.scrape_jobs.update_one(
                                 {"id": job_id}, {"$set": {"progress": min(sub_progress, 95)}}
                             )
+                    else:
+                        stage = "read_single_place"
+                        details = await wait_for_place_details(page)
+                        if not details.get('name'):
+                            raise RuntimeError(
+                                "Google Maps opened a single place page but no place details loaded"
+                            )
+                        details['place_url'] = page.url
+                        results.append(details)
 
                     await browser.close()
 
             except Exception as e:
-                logger.warning(f"Batch scrape {job_id} location '{location}' failed: {e}")
+                await record_job_error(
+                    job_id,
+                    category,
+                    location,
+                    stage,
+                    e,
+                    source="batch_scrape",
+                    level="warning",
+                    context={
+                        "search_url": search_url,
+                        "location_index": loc_idx + 1,
+                        "total_locations": total_locations,
+                    },
+                )
 
             results = dedupe_scrape_results(results)
 
             # Save leads for this location
+            stage = "save_leads"
             for result in results:
                 identity = scrape_result_identity(result)
                 if identity and identity in seen_batch_identities:
@@ -2508,10 +2846,30 @@ async def run_batch_scrape(job_id: str, category: str, locations: list):
         logger.info(f"Batch scrape {job_id} done: {len(all_leads)} leads across {total_locations} locations")
 
     except Exception as e:
-        logger.error(f"Batch scrape {job_id} failed: {e}")
+        error_id = None
+        try:
+            error_entry = await record_job_error(
+                job_id,
+                category,
+                current_location,
+                stage,
+                e,
+                source="batch_scrape",
+                context={"total_locations": len(locations)},
+            )
+            error_id = error_entry.get("id")
+        except Exception as record_exc:
+            logger.error(f"Could not record batch scrape failure for {job_id}: {record_exc}")
+
         await db.scrape_jobs.update_one(
             {"id": job_id},
-            {"$set": {"status": "error", "error_message": str(e), "progress": 0}}
+            {"$set": {
+                "status": "error",
+                "error_message": str(e),
+                "progress": 0,
+                "failed_stage": stage,
+                "error_log_id": error_id,
+            }}
         )
 
 
@@ -2622,10 +2980,37 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(Exception)
+async def handle_unhandled_exception(request: Request, exc: Exception):
+    """Log unexpected API failures instead of only returning a generic 500."""
+    entry = await record_error(
+        "api",
+        f"Unhandled API error on {request.method} {request.url.path}: {exc}",
+        stage="api_request",
+        error=exc,
+        context={
+            "method": request.method,
+            "path": request.url.path,
+        },
+    )
+    logger.error(f"Unhandled API error logged as {entry.get('id')}")
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "Internal server error. Open the Error Log for details.",
+            "error_id": entry.get("id"),
+        },
+    )
+
+
 @app.on_event("startup")
 async def start_scheduler():
     browser_temp = configure_playwright_temp_dir()
     logger.info(f"Playwright temp directory: {browser_temp}")
+    try:
+        await backfill_job_errors()
+    except Exception as e:
+        logger.warning(f"Could not backfill job errors: {e}")
     asyncio.create_task(scheduler_loop())
     logger.info("Scheduler started")
 
