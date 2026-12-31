@@ -20,21 +20,13 @@ import {
   AlertTriangle, Lightbulb, Quote, Search, X, ChevronsLeft, ChevronsRight,
   ChevronLeft as PageLeft, ChevronRight as PageRight, Copy, Send, StickyNote, Loader2,
   Eye, MousePointerClick, CheckCircle2, XCircle, MailCheck, UserSearch, Linkedin, Building2, FileText, AtSign,
-  AlertCircle,
+  AlertCircle, Download, ShieldOff, ShieldAlert, MailX, ScanSearch,
 } from "lucide-react";
 import axios from "axios";
 import { toast } from "sonner";
-
-const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
-
-const errorDetail = (err, fallback) => {
-  const detail = err?.response?.data?.detail;
-  if (typeof detail === "string" && detail.trim()) return detail;
-  if (Array.isArray(detail) && detail.length) {
-    return detail.map((item) => item?.msg || JSON.stringify(item)).join("; ");
-  }
-  return fallback;
-};
+import OwnerReviewSection from "@/components/OwnerReviewSection";
+import CrossCheckDialog from "@/components/CrossCheckDialog";
+import { API, errorDetail, downloadLeadExport } from "@/lib/api";
 
 const OWNER_CONFIDENCE_STYLES = {
   high: "text-emerald-700 bg-emerald-50 border-emerald-200",
@@ -350,25 +342,167 @@ const TRACKING_STEPS = [
   { key: "clicked", label: "Clicked", icon: MousePointerClick, field: "clicked_at" },
 ];
 
+const TERMINAL_TRACKING_META = {
+  bounced: {
+    label: "Bounced",
+    icon: XCircle,
+    cls: "text-red-700 bg-red-50 border-red-200 dark:text-red-300 dark:bg-red-500/10 dark:border-red-500/40",
+    timestampField: "bounced_at",
+  },
+  complained: {
+    label: "Complaint",
+    icon: ShieldAlert,
+    cls: "text-red-700 bg-red-50 border-red-200 dark:text-red-300 dark:bg-red-500/10 dark:border-red-500/40",
+    timestampField: "complained_at",
+  },
+  unsubscribed: {
+    label: "Unsubscribed",
+    icon: MailX,
+    cls: "text-amber-700 bg-amber-50 border-amber-200 dark:text-amber-300 dark:bg-amber-500/10 dark:border-amber-500/40",
+    timestampField: "unsubscribed_at",
+  },
+  failed: {
+    label: "Send failed",
+    icon: AlertCircle,
+    cls: "text-orange-700 bg-orange-50 border-orange-200 dark:text-orange-300 dark:bg-orange-500/10 dark:border-orange-500/40",
+    timestampField: "failed_at",
+  },
+};
+
+const bounceTypeLabel = (type) => {
+  const value = String(type || "").trim().toLowerCase();
+  if (!value) return "";
+  if (value === "hard" || value === "permanent") return "Hard bounce";
+  if (value === "soft" || value === "transient") return "Soft bounce";
+  return value.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+};
+
+/** Effective tracking status, normalising legacy `bounced: true` payloads. */
+const trackingStatusOf = (tracking) => {
+  if (!tracking || typeof tracking !== "object") return "";
+  const raw = String(tracking.status || "").trim().toLowerCase();
+  if (raw) return raw;
+  if (tracking.bounced) return "bounced";
+  return "";
+};
+
+/**
+ * Whether sending outreach to this lead should be blocked, with a reason.
+ * Mirrors the backend's send-time suppression checks plus terminal tracking
+ * states (bounce / complaint / unsubscribe / failed send).
+ */
+const getSendBlockReason = (lead) => {
+  if (!lead) return "";
+  if (lead.email_opt_out) {
+    const raw = String(lead.email_opt_out_reason || "").trim().toLowerCase();
+    const reason = raw ? raw.replace(/[_-]+/g, " ") : "";
+    return reason
+      ? `Lead opted out of email (${reason}).`
+      : "Lead opted out of email outreach.";
+  }
+  const tracking = lead.email_tracking || {};
+  const status = trackingStatusOf(tracking);
+  const trackingRecipient = String(tracking.recipient || "").trim().toLowerCase();
+  const leadEmail = String(lead.email || "").trim().toLowerCase();
+  // A tracking record only blocks when it belongs to the address on the lead
+  // (or the record has no recipient recorded).
+  const trackingMatchesLead =
+    !trackingRecipient || !leadEmail || trackingRecipient === leadEmail;
+  if (lead.email_suppressed && trackingMatchesLead) {
+    const raw = String(lead.email_suppressed_reason || "").trim().toLowerCase();
+    const reason = raw ? raw.replace(/[_-]+/g, " ") : "";
+    return reason
+      ? `Email address suppressed (${reason}).`
+      : "Email address is on the suppression list.";
+  }
+  if (trackingMatchesLead && status === "bounced") {
+    const kind = bounceTypeLabel(tracking.bounce_type);
+    return `${kind || "Bounced"} on a previous email — this address is blocked.`;
+  }
+  if (trackingMatchesLead && status === "complained") {
+    return "Recipient complained about a previous email — sending is blocked.";
+  }
+  if (trackingMatchesLead && status === "unsubscribed") {
+    return "Recipient unsubscribed from outreach email.";
+  }
+  if (trackingMatchesLead && status === "failed") {
+    return "The previous email failed to send — verify the address before retrying.";
+  }
+  return "";
+};
+
 function EmailTracker({ tracking }) {
   if (!tracking) return null;
 
-  const isBounced = tracking.bounced;
+  const status = trackingStatusOf(tracking);
+  const terminal = TERMINAL_TRACKING_META[status];
 
-  if (isBounced) {
+  if (terminal) {
+    const Icon = terminal.icon;
+    const when = tracking[terminal.timestampField] || tracking.last_event_at || "";
+    const bounceKind = status === "bounced" ? bounceTypeLabel(tracking.bounce_type) : "";
+    const bounceReason = status === "bounced" ? String(tracking.bounce_reason || "").trim() : "";
+    const extraReason =
+      status === "failed"
+        ? String(tracking.failure_reason || tracking.failed_reason || tracking.error || "").trim()
+        : "";
     return (
-      <div className="flex items-center gap-1.5 text-[10px] font-mono text-red-600">
-        <XCircle size={12} />
-        <span>Bounced</span>
+      <div
+        className="space-y-1"
+        data-testid="email-tracker"
+        data-tracking-status={status}
+      >
+        <div
+          className={`inline-flex flex-wrap items-center gap-1.5 text-[10px] font-mono font-semibold px-1.5 py-0.5 border rounded-sm ${terminal.cls}`}
+          data-testid="email-tracking-terminal"
+          data-status={status}
+        >
+          <Icon size={11} />
+          <span>{terminal.label}</span>
+          {bounceKind && (
+            <span className="font-normal opacity-80" data-testid="email-bounce-type">
+              · {bounceKind}
+            </span>
+          )}
+        </div>
+        {bounceReason && (
+          <div
+            className="text-[10px] font-mono text-muted-foreground break-words"
+            data-testid="email-bounce-reason"
+          >
+            {bounceReason}
+          </div>
+        )}
+        {extraReason && (
+          <div className="text-[10px] font-mono text-muted-foreground break-words">
+            {extraReason}
+          </div>
+        )}
+        {when && (
+          <div className="text-[10px] font-mono text-muted-foreground">
+            {new Date(when).toLocaleString()}
+          </div>
+        )}
       </div>
     );
   }
 
   const statusOrder = ["sent", "delivered", "opened", "clicked"];
-  const currentIdx = statusOrder.indexOf(tracking.status || "sent");
+  let currentIdx = statusOrder.indexOf(status || "sent");
+  if (currentIdx < 0) {
+    // Unknown or missing status: fall back to whichever timestamp fields exist.
+    currentIdx = -1;
+    TRACKING_STEPS.forEach((step, i) => {
+      if (tracking[step.field]) currentIdx = Math.max(currentIdx, i);
+    });
+  }
 
   return (
-    <div className="space-y-1.5" data-testid="email-tracker">
+    <div
+      className="space-y-1.5"
+      data-testid="email-tracker"
+      data-tracking-status={status || "pending"}
+    >
       <div className="flex items-center gap-1">
         {TRACKING_STEPS.map((step, i) => {
           const done = i <= currentIdx;
@@ -435,7 +569,16 @@ export default function LeadTable({
   onLeadRefresh,
   onInvestigateSelected,
   ownerRunning = false,
+  jobId = null,
+  config = null,
+  currentJob = null,
 }) {
+  const currentJobId = jobId || leads[0]?.job_id || null;
+  const currentJobForCrossCheck = useMemo(() => {
+    if (currentJob) return currentJob;
+    const match = leads.find((lead) => lead?.job && (!lead.job.id || lead.job.id === currentJobId));
+    return match?.job || null;
+  }, [currentJob, leads, currentJobId]);
   const [sortField, setSortField] = useState("lead_score");
   const [sortDir, setSortDir] = useState("desc");
   const [expandedRow, setExpandedRow] = useState(null);
@@ -459,6 +602,18 @@ export default function LeadTable({
 
   // Notes editing
   const [editingNotes, setEditingNotes] = useState(null); // { leadId, notes }
+
+  // CSV export
+  const [exportingSelected, setExportingSelected] = useState(false);
+  const [exportingFiltered, setExportingFiltered] = useState(false);
+  const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [exportAllJobs, setExportAllJobs] = useState(false);
+  const [exportError, setExportError] = useState("");
+
+  // Cross-check / lookup dialog
+  const [crossCheckOpen, setCrossCheckOpen] = useState(false);
+  const crossCheckTriggerRef = useRef(null);
+
   const highlightRef = useRef(null);
   const highlightAppliedRef = useRef(null);
   const scrollTimerRef = useRef(null);
@@ -629,6 +784,65 @@ export default function LeadTable({
   const hasFilters = searchText || scoreFilter !== "all" || emailFilter !== "all" || siteFilter !== "all" || statusFilter !== "all";
   const clearFilters = () => { setSearchText(""); setScoreFilter("all"); setEmailFilter("all"); setSiteFilter("all"); setStatusFilter("all"); resetPage(); };
 
+  // ----- CSV export -------------------------------------------------------
+  const exportSelected = async () => {
+    if (selectedIds.length === 0 || exportingSelected) return;
+    // Never send an empty lead_ids list: the backend treats `lead_ids: []`
+    // as an explicit selection and would return "No leads found".
+    setExportingSelected(true);
+    try {
+      const payload = {
+        lead_ids: [...selectedIds],
+        ...(currentJobId ? { job_id: currentJobId, all_jobs: false } : { all_jobs: true }),
+        filename_prefix: "leadhunter-selected",
+      };
+      const result = await downloadLeadExport(payload);
+      const count = result.count ?? selectedIds.length;
+      toast.success(`Exported ${count} selected lead${count === 1 ? "" : "s"}`);
+    } catch (err) {
+      toast.error(err?.message || "Failed to export selected leads");
+    } finally {
+      setExportingSelected(false);
+    }
+  };
+
+  const openExportFiltered = () => {
+    setExportError("");
+    setExportAllJobs(!currentJobId);
+    setExportDialogOpen(true);
+  };
+
+  const confirmExportFiltered = async () => {
+    if (exportingFiltered || filtered.length === 0) return;
+    setExportingFiltered(true);
+    setExportError("");
+    try {
+      const scopeAllJobs = !currentJobId || exportAllJobs;
+      const payload = {
+        ...(currentJobId ? { job_id: currentJobId } : {}),
+        all_jobs: scopeAllJobs,
+        search: searchText.trim(),
+        score_filter: scoreFilter,
+        email_filter: emailFilter,
+        site_filter: siteFilter,
+        status_filter: statusFilter,
+        sort_field: sortField,
+        sort_dir: sortDir,
+        filename_prefix: "leadhunter-filtered",
+      };
+      const result = await downloadLeadExport(payload);
+      const count = result.count ?? filtered.length;
+      toast.success(`Exported ${count} filtered lead${count === 1 ? "" : "s"}`);
+      setExportDialogOpen(false);
+    } catch (err) {
+      const message = err?.message || "Failed to export filtered leads";
+      setExportError(message);
+      toast.error(message);
+    } finally {
+      setExportingFiltered(false);
+    }
+  };
+
   if (leads.length === 0) return <div className="p-8 text-center text-sm text-muted-foreground">No leads yet.</div>;
 
   const pageIds = paginated.map((lead) => lead.id);
@@ -710,6 +924,39 @@ export default function LeadTable({
           </Button>
         )}
 
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={openExportFiltered}
+          disabled={filtered.length === 0}
+          className="h-9 lg:h-7 text-xs px-2"
+          title="Export leads matching the current search, filters and sort as CSV"
+          data-testid="export-filtered-btn"
+        >
+          {exportingFiltered ? (
+            <Loader2 size={12} className="mr-1 animate-spin" />
+          ) : (
+            <Download size={12} className="mr-1" />
+          )}
+          Export filtered{hasFilters ? ` (${filtered.length})` : ""}
+        </Button>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setCrossCheckOpen(true)}
+          className="h-9 lg:h-7 text-xs px-2"
+          title="Cross-check pasted businesses, CSV rows, or owner contacts against stored leads across jobs"
+          data-testid="cross-check-btn"
+          aria-label="Open cross-check / lookup"
+          ref={crossCheckTriggerRef}
+        >
+          <ScanSearch size={12} className="mr-1" />
+          Cross-check
+        </Button>
+
         {selectedIds.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5" data-testid="bulk-actions">
             <span className="text-[11px] font-mono text-muted-foreground" data-testid="selected-count">
@@ -734,6 +981,23 @@ export default function LeadTable({
                 Find owners ({selectedIds.length})
               </Button>
             )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-9 lg:h-7 text-xs px-2"
+              disabled={exportingSelected}
+              onClick={exportSelected}
+              title={`Export ${selectedIds.length} selected lead${selectedIds.length === 1 ? "" : "s"} as CSV`}
+              data-testid="export-selected-btn"
+            >
+              {exportingSelected ? (
+                <Loader2 size={12} className="mr-1 animate-spin" />
+              ) : (
+                <Download size={12} className="mr-1" />
+              )}
+              Export selected ({selectedIds.length})
+            </Button>
             <Button
               type="button"
               size="sm"
@@ -794,6 +1058,9 @@ export default function LeadTable({
               const review = lead.review_analysis;
               const hasIntel = review?.status === "completed" && review?.service_opportunities?.length > 0;
               const globalIdx = startIdx + idx;
+              const trackingStatus = trackingStatusOf(lead.email_tracking);
+              const terminalMeta = TERMINAL_TRACKING_META[trackingStatus];
+              const sendBlockReason = getSendBlockReason(lead);
 
               return (
                 <React.Fragment key={lead.id}>
@@ -850,6 +1117,24 @@ export default function LeadTable({
                             <TooltipContent>Duplicate - exists in another job</TooltipContent>
                           </Tooltip>
                         )}
+                        {lead.email_opt_out && (
+                          <span
+                            className="text-[9px] font-mono font-semibold px-1 py-0 border border-rose-500/50 bg-rose-500/10 text-rose-700 dark:text-rose-300 shrink-0"
+                            title="Lead opted out of outreach email"
+                            data-testid={`lead-optout-badge-${lead.id}`}
+                          >
+                            OPT-OUT
+                          </span>
+                        )}
+                        {lead.email_suppressed && !lead.email_opt_out && (
+                          <span
+                            className="text-[9px] font-mono font-semibold px-1 py-0 border border-orange-500/50 bg-orange-500/10 text-orange-700 dark:text-orange-300 shrink-0"
+                            title={`Email address suppressed${lead.email_suppressed_reason ? `: ${String(lead.email_suppressed_reason).replace(/_/g, " ")}` : ""}`}
+                            data-testid={`lead-suppressed-badge-${lead.id}`}
+                          >
+                            SUPPRESSED
+                          </span>
+                        )}
                       </div>
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground max-w-[200px] truncate">{lead.address || "-"}</TableCell>
@@ -864,7 +1149,38 @@ export default function LeadTable({
                         </a>
                       ) : <span className="text-[10px] text-red-600 font-mono">No Site</span>}
                     </TableCell>
-                    <TableCell><EmailStatus email={lead.email} status={lead.email_status} /></TableCell>
+                    <TableCell>
+                      <EmailStatus email={lead.email} status={lead.email_status} />
+                      {(terminalMeta || lead.email_opt_out || lead.email_suppressed) && (
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                          {!lead.email_opt_out && !lead.email_suppressed && terminalMeta && (
+                            <span
+                              className={`inline-flex items-center gap-0.5 text-[9px] font-mono font-semibold uppercase px-1 py-0 border rounded-sm ${terminalMeta.cls}`}
+                              title="Latest email tracking status"
+                              data-testid={`lead-email-status-${lead.id}`}
+                            >
+                              {terminalMeta.label}
+                            </span>
+                          )}
+                          {lead.email_opt_out && (
+                            <span
+                              className="text-[9px] font-mono text-rose-700 dark:text-rose-300"
+                              data-testid={`lead-email-status-${lead.id}`}
+                            >
+                              Opted out
+                            </span>
+                          )}
+                          {!lead.email_opt_out && lead.email_suppressed && (
+                            <span
+                              className="text-[9px] font-mono text-orange-700 dark:text-orange-300"
+                              data-testid={`lead-email-status-${lead.id}`}
+                            >
+                              Suppressed
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </TableCell>
                     <TableCell className="text-xs font-mono">
                       {lead.rating ? <span className="flex items-center gap-1"><Star size={11} className="text-amber-500 fill-amber-500" />{lead.rating}</span> : <span className="text-muted-foreground/50">-</span>}
                     </TableCell>
@@ -930,17 +1246,58 @@ export default function LeadTable({
                               </div>
                               {/* Outreach button */}
                               <div className="mt-3">
+                                {(lead.email_opt_out || lead.email_suppressed) && (
+                                  <div className="mb-1.5 flex flex-wrap items-center gap-1">
+                                    {lead.email_opt_out && (
+                                      <span
+                                        className="inline-flex items-center gap-1 text-[9px] font-mono font-semibold uppercase tracking-wide px-1.5 py-0.5 border rounded-sm border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                                        data-testid="email-optout-badge"
+                                      >
+                                        <MailX size={10} />
+                                        Opted out
+                                        {lead.email_opt_out_reason
+                                          ? ` · ${String(lead.email_opt_out_reason).replace(/_/g, " ")}`
+                                          : ""}
+                                      </span>
+                                    )}
+                                    {lead.email_suppressed && (
+                                      <span
+                                        className="inline-flex items-center gap-1 text-[9px] font-mono font-semibold uppercase tracking-wide px-1.5 py-0.5 border rounded-sm border-orange-500/40 bg-orange-500/10 text-orange-700 dark:text-orange-300"
+                                        data-testid="email-suppressed-badge"
+                                      >
+                                        <ShieldAlert size={10} />
+                                        Suppressed
+                                        {lead.email_suppressed_reason
+                                          ? ` · ${String(lead.email_suppressed_reason).replace(/_/g, " ")}`
+                                          : ""}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
                                 <Button
                                   type="button"
                                   size="sm"
                                   className="h-7 text-xs"
                                   onClick={(e) => openOutreachDialog(lead, e)}
-                                  disabled={!lead.email && lead.email_status !== "found"}
+                                  disabled={
+                                    (!lead.email && lead.email_status !== "found") ||
+                                    Boolean(sendBlockReason)
+                                  }
+                                  title={sendBlockReason || undefined}
                                   data-testid="send-outreach-btn"
                                 >
                                   <Send size={12} className="mr-1.5" />
                                   {lead.email ? "Send Outreach Email" : "No email - extract first"}
                                 </Button>
+                                {sendBlockReason && (
+                                  <p
+                                    className="mt-1 text-[10px] font-mono text-rose-700 dark:text-rose-300 flex items-start gap-1"
+                                    data-testid="send-blocked-reason"
+                                  >
+                                    <ShieldOff size={11} className="mt-0.5 shrink-0" />
+                                    <span>{sendBlockReason}</span>
+                                  </p>
+                                )}
                               </div>
                               {/* Email Tracking */}
                               {lead.email_tracking && (
@@ -952,6 +1309,13 @@ export default function LeadTable({
 
                               {/* Owner Info Panel */}
                               <OwnerPanel owner={lead.owner_info} />
+
+                              {/* Human owner review, evidence, opt-out & history */}
+                              <OwnerReviewSection
+                                lead={lead}
+                                config={config}
+                                onLeadRefresh={onLeadRefresh}
+                              />
                             </div>
                             {/* Sales Intel */}
                             <div className="lg:col-span-2">
@@ -1109,6 +1473,131 @@ export default function LeadTable({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Export Filtered Leads Dialog */}
+      <Dialog
+        open={exportDialogOpen}
+        onOpenChange={(next) => {
+          if (exportingFiltered) return;
+          setExportDialogOpen(next);
+          if (!next) setExportError("");
+        }}
+      >
+        <DialogContent className="max-w-md" data-testid="export-filtered-dialog">
+          <DialogHeader>
+            <DialogTitle className="font-heading flex items-center gap-2">
+              <Download size={16} /> Export Filtered Leads
+            </DialogTitle>
+            <DialogDescription>
+              Download a CSV of the {filtered.length} lead{filtered.length === 1 ? "" : "s"}{" "}
+              matching the current search, filters and sort. Cell values are
+              formula-safe and UTF-8 encoded.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-1 text-xs">
+            <div className="rounded-sm border bg-muted/30 px-2.5 py-2 space-y-1 text-[11px] font-mono">
+              <div className="flex justify-between gap-3">
+                <span className="text-muted-foreground">Search</span>
+                <span className="truncate">{searchText.trim() || "—"}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-muted-foreground">Filters</span>
+                <span className="truncate">
+                  score {scoreFilter} · email {emailFilter} · site {siteFilter} ·
+                  pipeline {statusFilter}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-muted-foreground">Sort</span>
+                <span>
+                  {sortField} {sortDir}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-muted-foreground">Rows</span>
+                <span>{filtered.length}</span>
+              </div>
+            </div>
+
+            <label
+              className={`flex items-start gap-2 ${
+                currentJobId ? "cursor-pointer" : "opacity-80"
+              }`}
+            >
+              <input
+                type="checkbox"
+                className="mt-0.5 h-3.5 w-3.5 accent-primary cursor-pointer"
+                checked={!currentJobId || exportAllJobs}
+                disabled={!currentJobId || exportingFiltered}
+                onChange={(e) => setExportAllJobs(e.target.checked)}
+                data-testid="export-all-jobs-checkbox"
+              />
+              <span className="text-xs">
+                Export matching leads from all jobs
+                <span className="block text-[11px] text-muted-foreground mt-0.5">
+                  {currentJobId
+                    ? "Ignores the current job scope; the search and filters above still apply."
+                    : "No job is selected, so leads from all jobs are included."}
+                </span>
+              </span>
+            </label>
+
+            <p className="text-[10px] text-muted-foreground leading-relaxed">
+              Opt-out and suppression flags remain in the exported CSV so the
+              list stays consistent with compliance state.
+            </p>
+
+            {exportError && (
+              <div
+                className="rounded-sm border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive-foreground flex items-start gap-1.5"
+                data-testid="export-error"
+              >
+                <AlertCircle size={13} className="mt-0.5 shrink-0" />
+                <span>{exportError}</span>
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              className="h-8 text-xs"
+              disabled={exportingFiltered}
+              onClick={() => {
+                setExportDialogOpen(false);
+                setExportError("");
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              className="h-8 text-xs"
+              disabled={exportingFiltered || filtered.length === 0}
+              onClick={confirmExportFiltered}
+              data-testid="export-filtered-confirm-btn"
+            >
+              {exportingFiltered ? (
+                <Loader2 size={13} className="mr-1.5 animate-spin" />
+              ) : (
+                <Download size={13} className="mr-1.5" />
+              )}
+              {exportingFiltered
+                ? "Exporting..."
+                : `Export ${filtered.length} Lead${filtered.length === 1 ? "" : "s"}`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Cross-Check / Lookup Dialog */}
+      <CrossCheckDialog
+        open={crossCheckOpen}
+        onOpenChange={setCrossCheckOpen}
+        currentJobId={currentJobId}
+        currentJob={currentJobForCrossCheck}
+        returnFocusRef={crossCheckTriggerRef}
+      />
     </div>
   );
 }

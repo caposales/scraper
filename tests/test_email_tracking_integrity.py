@@ -51,10 +51,19 @@ def clean_db():
     # Other test modules share the imported server module and may determine
     # which test database it uses, so seed into the database the app uses.
     db = mongo[server.db.name]
-    for collection in ("scrape_jobs", "leads", "email_tracking", "email_events"):
+    collections = (
+        "scrape_jobs",
+        "leads",
+        "email_tracking",
+        "email_events",
+        "email_suppressions",
+        "unsubscribe_tokens",
+        "audit_events",
+    )
+    for collection in collections:
         db[collection].delete_many({})
     yield db
-    for collection in ("scrape_jobs", "leads", "email_tracking", "email_events"):
+    for collection in collections:
         db[collection].delete_many({})
     mongo.close()
 
