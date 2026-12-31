@@ -22,8 +22,11 @@ import {
   BarChart3, Plus, Clock, CalendarClock, Pause, Play, Phone, Sparkles, UserSearch,
   Bug, RefreshCw, ChevronDown, ChevronUp, CheckCircle2,
   ClipboardList, GitMerge, History, Settings2, ShieldOff, XCircle, RotateCcw,
+  Database, ScanSearch,
 } from "lucide-react";
 import LeadTable from "@/components/LeadTable";
+import CrossCheckDialog from "@/components/CrossCheckDialog";
+import OwnerDataExplorer from "@/components/OwnerDataExplorer";
 import ReviewQueueDialog from "@/components/ReviewQueueDialog";
 import DuplicatesDialog from "@/components/DuplicatesDialog";
 import AuditHistoryDialog from "@/components/AuditHistoryDialog";
@@ -141,6 +144,10 @@ export default function Dashboard() {
   const [globalError, setGlobalError] = useState(null); // { message, page } | null
   const [highlightLeadId, setHighlightLeadId] = useState(null);
 
+  // Workspace navigation and global actions that do not depend on a selected job
+  const [mainView, setMainView] = useState("leads");
+  const [showGlobalCrossCheck, setShowGlobalCrossCheck] = useState(false);
+
   // Review / outreach operations dialogs
   const [showReviewQueue, setShowReviewQueue] = useState(false);
   const [showDuplicates, setShowDuplicates] = useState(false);
@@ -160,6 +167,7 @@ export default function Dashboard() {
   const auditTriggerRef = useRef(null);
   const suppressionsTriggerRef = useRef(null);
   const settingsTriggerRef = useRef(null);
+  const globalCrossCheckTriggerRef = useRef(null);
 
   const fetchJobs = useCallback(async () => {
     try {
@@ -337,6 +345,7 @@ export default function Dashboard() {
   );
 
   const navigateToLead = (lead) => {
+    setMainView("leads");
     setGlobalView(null);
     globalRequestRef.current += 1;
     clearTimeout(highlightTimerRef.current);
@@ -352,6 +361,7 @@ export default function Dashboard() {
   };
 
   const selectJob = (jobId) => {
+    setMainView("leads");
     if (jobId !== selectedJobIdRef.current) {
       clearTimeout(highlightTimerRef.current);
       setHighlightLeadId(null);
@@ -1329,6 +1339,57 @@ export default function Dashboard() {
 
         {/* Main Content */}
         <main className="flex-1 flex flex-col overflow-hidden min-w-0">
+          {/* Workspace toolbar: always available, even with no job selected */}
+          <div
+            role="toolbar"
+            aria-label="Workspace toolbar"
+            data-testid="workspace-toolbar"
+            className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b bg-background pl-14 pr-4 py-2 lg:pl-4"
+          >
+            <div className="flex flex-wrap items-center gap-1" aria-label="Workspace views">
+              <Button
+                type="button"
+                size="sm"
+                variant={mainView === "leads" ? "default" : "ghost"}
+                aria-pressed={mainView === "leads"}
+                data-testid="workspace-view-leads"
+                onClick={() => setMainView("leads")}
+                className="h-8 text-xs"
+              >
+                <Users size={13} className="mr-1.5" />
+                Leads
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={mainView === "owner-data" ? "default" : "ghost"}
+                aria-pressed={mainView === "owner-data"}
+                data-testid="workspace-view-owner-data"
+                onClick={() => setMainView("owner-data")}
+                className="h-8 text-xs"
+              >
+                <Database size={13} className="mr-1.5" />
+                Owner &amp; Business Lookup
+              </Button>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="global-cross-check-btn"
+              onClick={(event) => {
+                globalCrossCheckTriggerRef.current = event.currentTarget;
+                setShowGlobalCrossCheck(true);
+              }}
+              className="h-8 text-xs"
+            >
+              <ScanSearch size={13} className="mr-1.5" />
+              Cross-check a list
+            </Button>
+          </div>
+
+          {mainView === "leads" && (
+            <>
           {/* KPI Bar */}
           <div className="border-b grid grid-cols-3 lg:grid-cols-5 divide-x">
             <KpiCard
@@ -1385,10 +1446,27 @@ export default function Dashboard() {
               </button>
             </div>
           )}
+            </>
+          )}
 
           {/* Content */}
-          {!selectedJobId ? (
-            <EmptyState />
+          {mainView === "owner-data" ? (
+            <div
+              className="flex-1 min-h-0 overflow-hidden"
+              data-testid="owner-data-panel"
+            >
+              <OwnerDataExplorer
+                onOpenLead={(match) => {
+                  setMainView("leads");
+                  navigateToLead({ id: match.lead_id, job_id: match.job_id });
+                }}
+              />
+            </div>
+          ) : !selectedJobId ? (
+            <EmptyState
+              onOpenOwnerData={() => setMainView("owner-data")}
+              onOpenCrossCheck={() => setShowGlobalCrossCheck(true)}
+            />
           ) : !selectedJob ? (
             jobLoadError ? (
               <div className="flex-1 flex items-center justify-center p-6">
@@ -2461,6 +2539,15 @@ export default function Dashboard() {
         </DialogContent>
       </Dialog>
 
+      {/* Global Cross-check Dialog: available with or without a selected job */}
+      <CrossCheckDialog
+        open={showGlobalCrossCheck}
+        onOpenChange={setShowGlobalCrossCheck}
+        currentJobId={selectedJobId}
+        currentJob={selectedJob}
+        returnFocusRef={globalCrossCheckTriggerRef}
+      />
+
       {/* Review Queue Dialog */}
       <ReviewQueueDialog
         open={showReviewQueue}
@@ -2559,10 +2646,10 @@ function KpiCard({ label, value, icon, testId, mono, onClick }) {
   );
 }
 
-function EmptyState() {
+function EmptyState({ onOpenOwnerData, onOpenCrossCheck }) {
   return (
     <div className="flex-1 flex items-center justify-center">
-      <div className="text-center max-w-sm space-y-3">
+      <div className="text-center max-w-lg space-y-3 px-4">
         <div className="mx-auto w-12 h-12 border-2 border-dashed border-border flex items-center justify-center">
           <Globe size={20} className="text-muted-foreground" />
         </div>
@@ -2572,6 +2659,35 @@ function EmptyState() {
         <p className="text-sm text-muted-foreground font-body">
           Enter a business category and location in the sidebar, then hit
           &quot;Start Scrape&quot; to find leads from Google Maps.
+        </p>
+        <p className="text-xs text-muted-foreground font-body">
+          Or use a workspace tool now — no job is required:
+        </p>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            onClick={onOpenOwnerData}
+            data-testid="empty-open-owner-data"
+            className="h-8 text-xs"
+          >
+            <Database size={13} className="mr-1.5" />
+            Owner &amp; Business Lookup
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={onOpenCrossCheck}
+            data-testid="empty-open-cross-check"
+            className="h-8 text-xs"
+          >
+            <ScanSearch size={13} className="mr-1.5" />
+            Cross-check a list
+          </Button>
+        </div>
+        <p className="text-[11px] text-muted-foreground font-body">
+          Select a job in the sidebar to reveal the lead table and its toolbar.
         </p>
       </div>
     </div>

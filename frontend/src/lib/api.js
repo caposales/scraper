@@ -96,6 +96,40 @@ export const runCrossCheck = async (payload, options = {}) => {
   return res.data;
 };
 
+/** Owner & Business Lookup: imported owner datasets and records. */
+export const listOwnerDatasets = async (options = {}) => {
+  const res = await axios.get(`${API}/owner-data/datasets`, options);
+  return res.data;
+};
+
+/** Search imported owner records with optional LeadHunter cross-matches. */
+export const searchOwnerRecords = async (params, options = {}) => {
+  const res = await axios.get(`${API}/owner-data/records`, { ...options, params });
+  return res.data;
+};
+
+/**
+ * Upload an .xlsx/.csv as raw bytes. The backend reads the filename and
+ * dataset name from the query string so the API does not need a multipart
+ * parser dependency.
+ */
+export const importOwnerDataset = async (file, name = "", options = {}) => {
+  const bytes = await file.arrayBuffer();
+  const res = await axios.post(`${API}/owner-data/import`, bytes, {
+    ...options,
+    params: { filename: file.name || "owner-records", name: name || "" },
+    headers: { "Content-Type": "application/octet-stream", ...(options.headers || {}) },
+  });
+  return res.data;
+};
+
+export const deleteOwnerDataset = async (datasetId) => {
+  const res = await axios.delete(
+    `${API}/owner-data/datasets/${encodeURIComponent(datasetId)}`
+  );
+  return res.data;
+};
+
 export const formatDateTime = (value) => {
   if (!value) return "";
   const date = new Date(value);
@@ -206,6 +240,7 @@ export const auditActionTone = (action = "") => {
   if (action.startsWith("reviews.synced") || action.startsWith("review.")) return "teal";
   if (action.startsWith("email.") || action.includes("opt")) return "rose";
   if (action.startsWith("job.deleted")) return "rose";
+  if (action.startsWith("owner_data.")) return "sky";
   return "slate";
 };
 
@@ -240,6 +275,8 @@ export const AUDIT_ACTION_FILTER_OPTIONS = [
   { value: "duplicates.resolved", label: "Duplicates resolved" },
   { value: "reviews.synced", label: "Reviews synced" },
   { value: "lookup.cross_checked", label: "Cross-check lookup run" },
+  { value: "owner_data.imported", label: "Owner dataset imported" },
+  { value: "owner_data.deleted", label: "Owner dataset deleted" },
   { value: "email.sent", label: "Email sent" },
   { value: "email.bounced", label: "Email bounced" },
   { value: "email.complained", label: "Email complained" },

@@ -13,7 +13,8 @@ The application is split into:
   UI components.
 
 This README covers setup, configuration, the human-review / lead-operations /
-outreach-safety features, and the cross-check lookup tool.
+outreach-safety features, the cross-check lookup tool, and the Owner & Business
+Lookup workspace.
 
 ---
 
@@ -61,6 +62,22 @@ outreach-safety features, and the cross-check lookup tool.
 - Clustering of inputs and leads that share identifiers across jobs.
 - Read-only operation with an audit event summarizing the run.
 
+### Owner & Business Lookup
+
+- Import .xlsx (first visible worksheet) or .csv owner, contact, and business
+  registration lists.
+- Search and cross-filter by owner name, phone, email, business/LLC name,
+  registration number or status, address, city, ZIP, and county.
+- Privacy-limited import: only allow-listed owner/contact and
+  business-registration fields are mapped and stored; consumer-finance and
+  demographic columns are ignored.
+- Cross-reference records with stored LeadHunter leads by phone, email, owner
+  name, business/LLC name, and owner name + address.
+- Per-record manual lookup links for the WA Secretary of State business registry
+  and web search.
+- A workspace-level UI that is available even with no job selected; the global
+  **Cross-check a list** dialog is available there too.
+
 ---
 
 ## Architecture and repository layout
@@ -69,11 +86,12 @@ outreach-safety features, and the cross-check lookup tool.
 .
 ├── backend/
 │   ├── server.py              # FastAPI app, scraping, enrichment, and all APIs
+│   ├── owner_data.py          # Owner spreadsheet parser, search, and lead-match helpers
 │   ├── requirements.txt       # Pinned Python dependencies
 │   └── tests/                 # Backend test suite (in-memory fakes)
 ├── frontend/
 │   ├── src/
-│   │   ├── components/        # Dashboard, LeadTable, review/ops dialogs, etc.
+│   │   ├── components/        # Dashboard, LeadTable, OwnerDataExplorer, dialogs, etc.
 │   │   └── lib/api.js         # Axios API helpers and CSV/download utilities
 │   ├── package.json
 │   └── public/
@@ -92,6 +110,8 @@ MongoDB collections used by the newer workflows:
 | `email_suppressions` | Address-level do-not-email list (unique `email_lower`) |
 | `unsubscribe_tokens` | Per-recipient unsubscribe tokens (unique `token`) |
 | `email_tracking`, `email_events` | Outbound message tracking and raw webhook events |
+| `owner_datasets` | Imported owner dataset metadata, field mappings, and ignored-column counts |
+| `owner_records` | Privacy-limited owner records (canonical fields plus normalized match keys) |
 
 ---
 
@@ -242,6 +262,10 @@ Routes added for review, operations, outreach safety, and lookup:
 | `POST` | `/unsubscribe/{token}` | RFC 8058 one-click unsubscribe |
 | `POST` | `/webhooks/resend` | Resend event webhook (signed) |
 | `POST` | `/lookup/cross-check` | Cross-check pasted or structured leads against stored leads |
+| `GET` | `/owner-data/datasets` | List imported owner datasets, newest first |
+| `POST` | `/owner-data/import` | Import .xlsx/.csv owner records (`filename` and optional `name` query params; raw file body) |
+| `GET` | `/owner-data/records` | Search/filter owner records and compute LeadHunter cross-matches |
+| `DELETE` | `/owner-data/datasets/{dataset_id}` | Delete an imported owner dataset and its records |
 | `GET` | `/config` | Feature/configuration flags used by the UI |
 
 Core routes for scraping, jobs, leads, schedules, tracking, and email remain
@@ -986,8 +1010,13 @@ Each item in `leads` and `matches` is a whitelisted lead summary:
 
 ### UI
 
-- In a job's lead table toolbar, click **Cross-check**. The dialog opens clean
-  each time and lets you:
+- The workspace toolbar above the KPI row always exposes **Owner & Business
+  Lookup** and **Cross-check a list** — even on a fresh page with no job
+  selected. The "No job selected" empty state also offers both actions. The
+  in-table **Cross-check** button appears with the lead table toolbar once a
+  job is selected.
+- In a job's lead table toolbar, click **Cross-check** (or use the global
+  **Cross-check a list** button). The dialog opens clean each time and lets you:
   - paste leads/CSV rows into the text area,
   - choose scope: all jobs or the current job (displayed as
     `Category — Location` when available),
@@ -1000,6 +1029,228 @@ Each item in `leads` and `matches` is a whitelisted lead summary:
   read-only; the dialog does not modify leads.
 - Runs can be reviewed in **Audit** with action `lookup.cross_checked`
   ("Cross-check lookup run").
+
+---
+
+## Owner & Business Lookup
+
+### Entry points and workspace behaviour
+
+- The workspace toolbar above the KPI row is always rendered, even on a fresh
+  load with no job selected. It contains **Leads**, **Owner & Business
+  Lookup**, and **Cross-check a list**.
+- **Owner & Business Lookup** is a full-height workspace view backed by
+  `OwnerDataExplorer.jsx`; the import form is `OwnerDataImportDialog.jsx`.
+- If no job is selected, the **No job selected** empty state also shows
+  **Owner & Business Lookup** and **Cross-check a list** buttons. The old
+  behaviour (nothing but a "select a job" message) is gone.
+- Selecting a job in the sidebar or opening a lead returns to the Leads view.
+  From a matched record, **Open lead** switches to the Leads view and highlights
+  the matched stored lead.
+- The global **Cross-check a list** button opens the existing cross-check dialog
+  with or without a selected job. When a job is selected, the dialog's current
+  job scope is enabled; otherwise it checks all jobs. The in-table
+  **Cross-check** button remains in the lead table toolbar
+  (`aria-label="Lead table toolbar"`) when a job and its leads are loaded.
+
+### Supported files and limits
+
+- `.xlsx` — the first visible worksheet is read (later worksheets are ignored).
+  Inline strings, shared strings, numbers, booleans, and blank cells are
+  handled. Password-protected or damaged workbooks are rejected.
+- `.csv` — comma, semicolon, tab, and pipe delimiters are detected with
+  `csv.Sniffer`; UTF-8 (with or without BOM), cp1252, and latin-1 encodings are
+  supported.
+- Limits: 10 MB upload, 50,000 data rows, 200 columns, and a header row found
+  within the first 12 rows. Old binary `.xls` files and `.xlsm` files are not
+  accepted.
+- Blank rows are skipped. Rows with no name, business/LLC, phone, email, or
+  registration value are skipped and counted in `skipped_rows`.
+- Filter strings are limited to 300 characters; page size is 1–200 (UI offers
+  25/50/100).
+
+### Field mapping and privacy boundary
+
+Headers are normalized (lowercased, punctuation collapsed to underscores) and
+matched against an allow-list of aliases. Only these canonical fields are
+imported:
+
+| Field | Typical source headers | Notes |
+| --- | --- | --- |
+| `name` | `owner_name`, `owner`, `name`, `full_name`, `governor_name` | `first` + `last` are joined when no explicit name column exists |
+| `business_name` | `business_name`, `company`, `llc`, `entity_name`, `dba` | Business / LLC / entity name |
+| `registration_id` | `registration_number`, `llc_registration`, `entity_number`, `ubi`, `ubi_number`, `filing_number` | LLC / business registration number |
+| `registration_status` | `registration_status`, `entity_status`, `business_status`, `llc_status` | e.g. Active / Inactive |
+| `phone` | `phone`, `cell`, `cell_phone`, `mobile`, `telephone`, `owner_phone` | Formatted values are kept for display; a 10-digit key is stored for matching |
+| `email` | `email`, `email_address`, `owner_email`, `contact_email` | Case-folded for matching |
+| `address` | `address`, `address1`, `street_address`, `mailing_address`, `business_address` | Unit/suite words are dropped for address matching only |
+| `address2` | `address2`, `suite`, `unit`, `apt` | Preserved for display |
+| `city` | `city`, `town`, `municipality` | |
+| `state` | `state`, `state_code`, `province` | |
+| `zip` | `zip`, `zip_code`, `postal_code` | |
+| `county` | `county`, `county_name` | |
+
+**Columns outside this allow-list are ignored.** Their headers are reported in
+`ignored_columns` (the UI shows only the count); their values are never mapped,
+stored, searched, or returned. Consumer-finance and demographic source columns
+such as home value, estimated income, summarized credit score, estimated age,
+gender, marital status, and homeowner status are deliberately excluded. The raw
+uploaded file is discarded after parsing; only canonical fields plus normalized
+matching keys (`phone_norm`, `email_norm`, `address_norm`) are stored in
+`owner_records`.
+
+The UI shows the detected fields for the selected dataset. If it has no `email`
+or no business/registration columns, those filter inputs are disabled and a note
+explains that this information is not present rather than fabricating it.
+
+### Search, cross-filtering, and results
+
+- `q` is a free-text token search across all safe canonical fields plus the
+  normalized phone and email keys. Every token must match.
+- Targeted filters are available for **owner name**, **phone**, **email**,
+  **business / LLC**, **registration / UBI** (matches number or status),
+  **address**, **city**, **state** (API), **ZIP**, and **county**. Name, email,
+  business, registration, address, city, state, and county use whole-token
+  matching; phone strips non-digits and requires the digits to occur in the
+  stored 10-digit phone key.
+- **LeadHunter match** filters by `all`, `matched`, or `unmatched`.
+- Sort by source order, name, city, or ZIP. Results are paginated server-side
+  with the page count and total record/match counts shown above the table.
+- Verified source data is never modified by searching. Searches do not write
+  audit events; imports and deletions do (see below).
+
+Rows show Owner, Phone, Address, County, LeadHunter matches, a **WA SOS**
+registry link, and a **Details** expander. Email, business/LLC, and
+business/registration columns appear only when the dataset actually has those
+fields. Expanding a row shows the remaining fields, a manual-records lookup
+section, and full match evidence. The table scrolls horizontally on narrow
+screens (the side-browser panel).
+
+### LeadHunter cross-reference
+
+Every record in the selected dataset is compared with all stored leads,
+regardless of which job or page is showing. Matching uses normalized,
+deterministic signals and never edits either side:
+
+| Signal | Score | Confidence | Notes |
+| --- | --- | --- | --- |
+| Owner name + matching street address | 98 | high | Record name matches an owner (primary, co-owner, or legacy owner field) and normalized street addresses match |
+| Owner phone exact | 95 | high | Record phone matches `owner_info.personal_phone` / legacy `owner_phone` |
+| Owner email exact | 95 | high | Record email matches `personal_email` / legacy `owner_email` |
+| Business / LLC name exact | 90 | high | Normalized full name; legal suffix words are trimmed for a fallback key |
+| Business / LLC name (legal suffix removed) | 86 | medium | e.g. `Smith Plumbing` vs `Smith Plumbing Inc` |
+| Business phone exact | 85 | medium | Record phone matches the lead's business phone |
+| Business email exact | 85 | medium | Record email matches lead email or `owner_info.website_email` |
+| Owner name match | 80 | medium | Owner name variants (order, middle initial, suffix) match |
+
+Confidence is `high` at 90+, `medium` at 75–89. The match score is the highest
+signal score; all matching signals are listed as reasons. Names are
+order/initial/suffix-tolerant but **not** edit-distance fuzzy: a different
+person's similar name does not match. Co-owners in `owner_info.other_owners`
+and legacy top-level `owner_name` / `owner_email` / `owner_phone` fields are
+included. Address matching uses street-suffix normalization, drops
+suite/unit suffixes, and accepts exact or prefix matches where the shorter
+normalized address is at least 12 characters.
+
+The API returns at most 10 match cards per record and reports the exact total
+in `match_count`; the UI says when more matches exist. A record's `matches`
+contain only whitelisted lead fields (lead name, address, phones/emails, owner
+contacts, job category/location, score, confidence, reasons). Internal tokens,
+notes, `_id`, and other unapproved fields are never included. Because
+owner-name-only matches are medium confidence, treat them as candidates to
+verify, not proof of identity.
+
+### Import, storage, and lifecycle
+
+- Upload uses a raw-body request instead of multipart form data, so the backend
+  needs no `python-multipart` dependency:
+
+  ```powershell
+  curl.exe -X POST "http://127.0.0.1:8000/api/owner-data/import?filename=owners.xlsx&name=Spokane%20sample" `
+    -H "Content-Type: application/octet-stream" `
+    --data-binary "@owners.xlsx"
+  ```
+
+  The frontend helper reads the selected file into an `ArrayBuffer` and sends
+  the same request.
+- Each import creates a dataset (`owner_datasets`) with a UUID, name, filename,
+  format, record count, detected fields, source-column mapping, ignored-column
+  list, and timestamp, then inserts canonical `owner_records` documents with
+  `dataset_id`, per-dataset record ids, and source order. The raw file is not
+  saved.
+- Storage is all-or-nothing: if record insertion fails, inserted records and the
+  dataset metadata are removed and the API returns 500.
+- Imports write audit action `owner_data.imported`; deleting writes
+  `owner_data.deleted`. Events contain counts and filenames/dataset names, not
+  imported contact values. Both actions are available in the Audit filters.
+- `DELETE /api/owner-data/datasets/{dataset_id}` removes the dataset metadata
+  and all of its owner records. The UI exposes **Remove dataset** with an inline
+  confirmation.
+- `GET /api/owner-data/records` accepts `dataset_id`, `q`, `name`, `phone`,
+  `email`, `business`, `registration`, `address`, `city`, `state`, `zip`,
+  `county`, `match` (`all|matched|unmatched`), `sort`
+  (`source|name|city|zip`), `page`, and `per_page`. Omitting `dataset_id`
+  searches across all imported datasets. The response includes whitelisted
+  items, pagination metadata, dataset metadata, and a summary with total,
+  matched/unmatched, and filtered counts.
+- Request validation errors are 400/404; oversized uploads are 413; storage
+  failures are 500.
+
+### Manual registry lookup and missing columns
+
+- The data file is not treated as an LLC registry. Each record links to the
+  Washington Secretary of State Corporations and Charities System business
+  search (`https://ccfs.sos.wa.gov/#/BusinessSearch`) and to a web search for
+  the owner/business. These are plain external links opened by the user; the
+  app never calls a registry or search engine automatically from this screen.
+- The backend's existing owner investigation still reports WA SOS and WA DOR as
+  requiring manual/browser verification, so those registries are not scraped
+  automatically. If a source spreadsheet includes real emails, LLC names,
+  registration numbers, or statuses, map them through the supported columns and
+  they become searchable. Where a column is absent, the corresponding filters
+  are disabled and the UI says it is not in the dataset; values are never
+  invented.
+- Email discovery is not part of the owner import. A future spreadsheet with an
+  `email` column is searchable immediately.
+
+### UI outline and test hooks
+
+- Workspace toolbar: `workspace-toolbar`, `workspace-view-leads`,
+  `workspace-view-owner-data`, `global-cross-check-btn`.
+- Empty state (no job): `empty-open-owner-data`, `empty-open-cross-check`.
+- Owner Lookup: `owner-data-view`, `owner-data-import-btn`,
+  `owner-import-dialog`, `owner-import-file`, `owner-import-name`,
+  `owner-import-error`; dataset controls `owner-dataset-select`,
+  `owner-data-refresh-btn`, `owner-dataset-remove-btn`; missing-fields note
+  `owner-missing-fields-note`.
+- Filters: `owner-data-search`, `owner-filter-<field>` for `name`, `phone`,
+  `email`, `business`, `registration`, `address`, `city`, `zip`, `county`;
+  `owner-filter-match`, `owner-filter-apply`, `owner-filter-clear`.
+- Results: `owner-results-summary`, `owner-sort-select`, `owner-per-page-select`,
+  `owner-data-table`, `owner-row-<record_id>`, `owner-row-toggle-<record_id>`,
+  `owner-row-detail-<record_id>`, `owner-registry-link-<record_id>`,
+  `owner-prev-page`, `owner-next-page`, `owner-records-empty`,
+  `owner-records-error`, `owner-records-loading`.
+- Match cards: `owner-match-<record_id>-<lead_id>` and
+  `owner-match-open-<record_id>-<lead_id>`.
+
+### Limitations
+
+- Only the first visible worksheet of an `.xlsx` file is imported; there is no
+  multi-sheet selector and no `.xls`/`.xlsm` support.
+- The importer maps by header alias automatically; there is no interactive
+  column-mapping step. Unrecognized headers must be renamed in the source file
+  to one of the supported aliases.
+- Cross-reference matches depend entirely on the LeadHunter owner/contact data
+  already stored. A consumer/homeowner list will not normally contain the
+  business names, LLC registrations, or owner emails of stored business leads.
+- Matching is deterministic and conservative; it is not a people-search engine
+  and does not do fuzzy edit-distance matching, credit/income filtering, or
+  automated email discovery.
+- WA SOS business lookup requires manual interaction and is not automated.
+- Owner data is held in MongoDB without encryption or authentication at the app
+  layer, like the rest of LeadHunter. Use it only in a trusted environment, and
+  delete datasets when they are no longer needed.
 
 ---
 
@@ -1026,19 +1277,26 @@ PYTHONPATH=. LEADHUNTER_DISABLE_ERROR_LOG=1 python -m pytest tests -q
 
 At the time of writing:
 
-- `backend/tests`: **220 passed** (4 FastAPI `on_event` deprecation warnings).
+- `backend/tests`: **242 passed** (4 FastAPI `on_event` deprecation warnings).
 - `backend/tests/test_cross_check.py`: **96 passed**.
-- Root `tests/`: **13 passed**.
+- `backend/tests/test_owner_data.py`: **22 passed**.
+- Root `tests/`: **13 passed** (5 Starlette/anyio deprecation warnings).
 - Frontend production build (`CI=false npm run build`): compiled successfully
-  (main JS 211 kB gzip, CSS 12 kB gzip).
+  (main JS 218.98 kB gzip, CSS 12.47 kB gzip).
 
 The cross-check tests cover parsing (CSV/TSV/pipe/semicolon, headers,
 freeform, structured rows, validation limits), matching signals and weights,
 fuzzy matches, scope, clustering and shared identifiers, owner aggregation,
-response shape/security, and audit events. The review/ops/outreach
-tests cover owner review actions and queue logic, duplicate detection and
-merge behavior, CSV export, cancel/retry, audit, suppression and send blocks,
-webhook handling, tokens, unsubscribe, provider sync, and edge cases.
+response shape/security, and audit events. The owner-data tests cover XLSX
+(shared and inline strings) and CSV parsing, first/last name joining, the
+privacy boundary (sensitive columns are never stored or returned), all search
+filters and sort modes, phone/email/name/address/business matching signals,
+legacy and co-owner matching, match caps, pagination/clamping, import cleanup,
+dataset deletion, validation errors, upload-size limits, route registration,
+and audit events. The review/ops/outreach tests cover owner review actions and
+queue logic, duplicate detection and merge behavior, CSV export, cancel/retry,
+audit, suppression and send blocks, webhook handling, tokens, unsubscribe,
+provider sync, and edge cases.
 
 ---
 
@@ -1050,6 +1308,17 @@ webhook handling, tokens, unsubscribe, provider sync, and edge cases.
 - **Lead data is personal data.** Emails, phones, owner names, and addresses
   are stored and exported. Handle retention, access, and deletion according to
   applicable law and your internal policy.
+- **Imported owner data is also personal data.** `owner_records` stores names,
+  phones, addresses, and (when supplied) emails and business registrations
+  without app-level authentication or encryption. Only the allow-listed columns
+  are imported and consumer-finance/demographic columns are dropped, but the
+  remaining contact data is still sensitive. Delete datasets when no longer
+  needed. The sample consumer workbook is a test file, not an authoritative
+  source of business ownership.
+- **Manual registry links.** WA SOS and web-search links open externally and are
+  never queried automatically by this feature. WA SOS may require interactive
+  verification. Verify business ownership through official records before
+  relying on it; a name-only cross-match is a candidate, not proof.
 - **Resend compliance.** Configure a verified sending domain, a real
   `OUTREACH_REPLY_TO`, `PUBLIC_BASE_URL`, and a webhook secret before sending
   real campaigns. The Resend sandbox sender (`onboarding@resend.dev`) is for
@@ -1066,9 +1335,12 @@ webhook handling, tokens, unsubscribe, provider sync, and edge cases.
   accordingly.
 - **Known limitations.** Real Resend delivery, Svix webhook delivery, Google
   Places, and custom review providers are not exercised by the automated test
-  suite; it uses fakes. No rate limiting or per-user audit actor identity is
+  suite; it uses fakes, and the owner-data tests use synthetic fixtures rather
+  than the sample workbook. No rate limiting or per-user audit actor identity is
   implemented. Cross-check runs in-process over the scoped lead collection and
-  is bounded by the request limits above. Error logging and scheduler behavior
-  depend on the deployment environment.
+  is bounded by the request limits above. Owner matching loads the selected
+  dataset and stored leads in process; datasets are capped at 50,000 records at
+  import. Error logging and scheduler behavior depend on the deployment
+  environment.
 - **Configuration changes** to environment variables are read at backend
   startup; restart `uvicorn` after editing `backend/.env`.

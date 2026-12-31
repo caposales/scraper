@@ -30,6 +30,16 @@ import hashlib
 import secrets
 import resend
 from svix.webhooks import Webhook
+from owner_data import (
+    MAX_IMPORT_BYTES,
+    OWNER_FIELD_ORDER,
+    OwnerDataError,
+    filter_owner_records,
+    match_owner_records,
+    parse_owner_spreadsheet,
+    public_owner_record,
+    sort_owner_records,
+)
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -9487,6 +9497,368 @@ async def get_lead_history(lead_id: str, limit: int = 100):
     return {"lead_id": lead_id, "events": events, "total": total}
 
 
+# ---------------------------------------------------------------------------
+# Owner & Business Lookup (imported owner records + LeadHunter cross-match)
+# ---------------------------------------------------------------------------
+
+_OWNER_DATASET_PUBLIC_KEYS = (
+    "id",
+    "name",
+    "filename",
+    "format",
+    "record_count",
+    "fields",
+    "source_columns",
+    "ignored_columns",
+    "created_at",
+)
+
+
+def _owner_dataset_payload(dataset):
+    return {
+        key: dataset.get(key)
+        for key in _OWNER_DATASET_PUBLIC_KEYS
+        if key in dataset
+    }
+
+
+@api_router.get("/owner-data/datasets")
+async def list_owner_datasets():
+    """List imported owner datasets (newest first). Raw files are never stored."""
+    collection = getattr(db, "owner_datasets", None)
+    datasets = []
+    if collection is not None:
+        datasets = await collection.find({}, {"_id": 0}).to_list(None)
+    datasets.sort(
+        key=lambda item: (item.get("created_at") or "", item.get("id") or ""),
+        reverse=True,
+    )
+    return {"datasets": [_owner_dataset_payload(item) for item in datasets]}
+
+
+@api_router.post("/owner-data/import")
+async def import_owner_data(
+    request: Request,
+    filename: str = "",
+    name: Optional[str] = "",
+):
+    """Import an .xlsx (first visible worksheet) or .csv of owner/contact records."""
+    filename = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not filename:
+        raise HTTPException(status_code=400, detail="Choose an .xlsx or .csv file to import")
+    ext = Path(filename).suffix.lower()
+    if ext not in (".xlsx", ".csv"):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file type. Upload an .xlsx workbook or a .csv file.",
+        )
+    chunks = []
+    total_bytes = 0
+    try:
+        async for chunk in request.stream():
+            total_bytes += len(chunk)
+            if total_bytes > MAX_IMPORT_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        "File is too large. Imports are limited to "
+                        f"{MAX_IMPORT_BYTES // (1024 * 1024)} MB."
+                    ),
+                )
+            if chunk:
+                chunks.append(chunk)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail="Could not read the uploaded file"
+        ) from exc
+    raw = b"".join(chunks)
+    if not raw:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+    try:
+        parsed = parse_owner_spreadsheet(raw, filename)
+    except OwnerDataError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    datasets_collection = getattr(db, "owner_datasets", None)
+    records_collection = getattr(db, "owner_records", None)
+    if datasets_collection is None or records_collection is None:
+        raise HTTPException(status_code=500, detail="Owner data storage is unavailable")
+
+    dataset_id = str(uuid.uuid4())
+    default_name = Path(filename).stem.replace("_", " ").strip() or "Owner dataset"
+    dataset_name = (str(name or "").strip() or default_name)[:120]
+    dataset = {
+        "id": dataset_id,
+        "name": dataset_name,
+        "filename": filename,
+        "format": parsed.get("format") or ext.lstrip("."),
+        "record_count": len(parsed["records"]),
+        "fields": parsed["fields"],
+        "source_columns": parsed["source_columns"],
+        "ignored_columns": parsed["ignored_columns"],
+        "created_at": _now_iso(),
+        "skipped_rows": parsed.get("skipped_rows", 0),
+    }
+    record_docs = []
+    for index, record in enumerate(parsed["records"], start=1):
+        document = dict(record)
+        document["id"] = f"{dataset_id}-{index}"
+        document["dataset_id"] = dataset_id
+        document["seq"] = index
+        record_docs.append(document)
+
+    try:
+        await datasets_collection.insert_one(dict(dataset))
+        insert_many = getattr(records_collection, "insert_many", None)
+        if insert_many is not None:
+            for start in range(0, len(record_docs), 1000):
+                await insert_many(record_docs[start : start + 1000], ordered=False)
+        else:
+            for document in record_docs:
+                await records_collection.insert_one(document)
+    except Exception:
+        try:
+            await records_collection.delete_many({"dataset_id": dataset_id})
+        except Exception:
+            pass
+        try:
+            await datasets_collection.delete_one({"id": dataset_id})
+        except Exception:
+            pass
+        logger.exception("Could not store imported owner dataset")
+        raise HTTPException(
+            status_code=500, detail="Could not save the imported owner records"
+        )
+
+    await record_audit_event(
+        "owner_data.imported",
+        f"Imported {len(record_docs)} owner records into {dataset_name}",
+        entity_type="owner_dataset",
+        entity_id=dataset_id,
+        details={
+            "record_count": len(record_docs),
+            "format": dataset["format"],
+            "ignored_column_count": len(dataset["ignored_columns"]),
+        },
+    )
+    return {
+        "dataset": _owner_dataset_payload(dataset),
+        "imported": len(record_docs),
+        "skipped_rows": dataset["skipped_rows"],
+    }
+
+
+@api_router.delete("/owner-data/datasets/{dataset_id}")
+async def delete_owner_dataset(dataset_id: str):
+    """Delete an imported owner dataset and all of its records."""
+    dataset_id = (dataset_id or "").strip()
+    datasets_collection = getattr(db, "owner_datasets", None)
+    existing = None
+    if datasets_collection is not None:
+        existing = await datasets_collection.find_one(
+            {"id": dataset_id}, {"_id": 0, "id": 1, "name": 1}
+        )
+    if not existing:
+        raise HTTPException(status_code=404, detail="Dataset not found")
+    deleted_records = 0
+    records_collection = getattr(db, "owner_records", None)
+    if records_collection is not None:
+        try:
+            result = await records_collection.delete_many({"dataset_id": dataset_id})
+            deleted_records = int(getattr(result, "deleted_count", 0) or 0)
+        except Exception:
+            logger.exception("Could not delete owner records for dataset %s", dataset_id)
+            raise HTTPException(
+                status_code=500, detail="Could not delete the owner dataset"
+            )
+    try:
+        await datasets_collection.delete_one({"id": dataset_id})
+    except Exception:
+        logger.exception("Could not delete owner dataset metadata %s", dataset_id)
+        raise HTTPException(status_code=500, detail="Could not delete the owner dataset")
+    await record_audit_event(
+        "owner_data.deleted",
+        f"Deleted owner dataset {existing.get('name') or dataset_id}",
+        entity_type="owner_dataset",
+        entity_id=dataset_id,
+        details={"records_deleted": deleted_records},
+    )
+    return {"deleted": True, "id": dataset_id, "records_deleted": deleted_records}
+
+
+@api_router.get("/owner-data/records")
+async def list_owner_records(
+    dataset_id: Optional[str] = "",
+    q: Optional[str] = "",
+    name: Optional[str] = "",
+    phone: Optional[str] = "",
+    email: Optional[str] = "",
+    business: Optional[str] = "",
+    registration: Optional[str] = "",
+    address: Optional[str] = "",
+    city: Optional[str] = "",
+    state: Optional[str] = "",
+    zip: Optional[str] = "",
+    county: Optional[str] = "",
+    match: str = "all",
+    sort: str = "source",
+    page: int = 1,
+    per_page: int = 50,
+):
+    """Search imported owner records, with optional LeadHunter cross-matches."""
+    dataset_id = (dataset_id or "").strip()
+    match_mode = (match or "all").strip().lower()
+    sort_mode = (sort or "source").strip().lower()
+    if page < 1:
+        raise HTTPException(status_code=400, detail="page must be 1 or greater")
+    if per_page < 1 or per_page > 200:
+        raise HTTPException(status_code=400, detail="per_page must be between 1 and 200")
+    if match_mode not in ("all", "matched", "unmatched"):
+        raise HTTPException(
+            status_code=400, detail="match must be all, matched, or unmatched"
+        )
+    if sort_mode not in ("source", "name", "city", "zip"):
+        raise HTTPException(
+            status_code=400, detail="sort must be source, name, city, or zip"
+        )
+    text_filters = {
+        "q": q or "",
+        "name": name or "",
+        "phone": phone or "",
+        "email": email or "",
+        "business": business or "",
+        "registration": registration or "",
+        "address": address or "",
+        "city": city or "",
+        "state": state or "",
+        "zip": zip or "",
+        "county": county or "",
+    }
+    for field_name, value in text_filters.items():
+        if len(str(value)) > 300:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{field_name} filter must be 300 characters or fewer",
+            )
+
+    dataset = None
+    if dataset_id:
+        datasets_collection = getattr(db, "owner_datasets", None)
+        if datasets_collection is not None:
+            dataset = await datasets_collection.find_one(
+                {"id": dataset_id}, {"_id": 0}
+            )
+        if not dataset:
+            raise HTTPException(status_code=404, detail="Dataset not found")
+
+    records_collection = getattr(db, "owner_records", None)
+    records = []
+    if records_collection is not None:
+        query = {"dataset_id": dataset_id} if dataset_id else {}
+        records = await records_collection.find(query, {"_id": 0}).to_list(None)
+
+    leads_collection = getattr(db, "leads", None)
+    leads = []
+    if leads_collection is not None:
+        leads = await leads_collection.find(
+            {},
+            {
+                "_id": 0,
+                "id": 1,
+                "job_id": 1,
+                "name": 1,
+                "address": 1,
+                "phone": 1,
+                "email": 1,
+                "owner_name": 1,
+                "owner_email": 1,
+                "owner_phone": 1,
+                "owner_info": 1,
+            },
+        ).to_list(None)
+    jobs_collection = getattr(db, "scrape_jobs", None)
+    jobs = []
+    if jobs_collection is not None:
+        jobs = await jobs_collection.find(
+            {}, {"_id": 0, "id": 1, "category": 1, "location": 1}
+        ).to_list(None)
+    jobs_by_id = {job.get("id"): job for job in jobs if job.get("id")}
+    match_results = match_owner_records(records, leads, jobs_by_id)
+    matched_count = sum(
+        1 for entry in match_results.values() if entry.get("count")
+    )
+
+    filtered = filter_owner_records(
+        records,
+        q=text_filters["q"],
+        name=text_filters["name"],
+        phone=text_filters["phone"],
+        email=text_filters["email"],
+        business=text_filters["business"],
+        registration=text_filters["registration"],
+        address=text_filters["address"],
+        city=text_filters["city"],
+        state=text_filters["state"],
+        zip=text_filters["zip"],
+        county=text_filters["county"],
+        match=match_mode,
+        matches_by_id=match_results,
+    )
+    filtered_matched = sum(
+        1
+        for record in filtered
+        if (match_results.get(record.get("id")) or {}).get("count")
+    )
+    filtered = sort_owner_records(filtered, sort_mode)
+    total = len(filtered)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    effective_page = min(page, total_pages)
+    start = (effective_page - 1) * per_page
+    page_records = filtered[start : start + per_page]
+
+    if dataset is not None:
+        fields = [
+            field
+            for field in (dataset.get("fields") or [])
+            if field in OWNER_FIELD_ORDER
+        ]
+    else:
+        fields = [
+            field
+            for field in OWNER_FIELD_ORDER
+            if any(record.get(field) for record in records)
+        ]
+    items = []
+    for record in page_records:
+        item = public_owner_record(record, fields)
+        match_entry = match_results.get(record.get("id")) or {
+            "count": 0,
+            "matches": [],
+        }
+        item["match_count"] = match_entry["count"]
+        item["matches"] = match_entry["matches"]
+        items.append(item)
+
+    return {
+        "items": items,
+        "total": total,
+        "page": effective_page,
+        "per_page": per_page,
+        "total_pages": total_pages,
+        "dataset": _owner_dataset_payload(dataset) if dataset is not None else None,
+        "summary": {
+            "records": len(records),
+            "matched": matched_count,
+            "unmatched": len(records) - matched_count,
+            "filtered": total,
+            "filtered_matched": filtered_matched,
+            "filtered_unmatched": total - filtered_matched,
+        },
+    }
+
+
 app.include_router(api_router)
 
 CORS_ORIGINS = [
@@ -9568,6 +9940,8 @@ async def start_scheduler():
         ("audit_events", (("job_id", False), ("lead_id", False), ("created_at", False))),
         ("email_suppressions", (("email_lower", True),)),
         ("unsubscribe_tokens", (("token", True), ("lead_id", False))),
+        ("owner_records", (("dataset_id", False), ("id", True))),
+        ("owner_datasets", (("id", True),)),
     ):
         collection = getattr(db, collection_name, None)
         if collection is None:
