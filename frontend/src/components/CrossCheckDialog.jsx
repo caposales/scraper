@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertCircle, Building2, ChevronDown, ChevronRight, ExternalLink, Globe, Layers,
-  ListChecks, Loader2, Mail, MapPin, Phone, ScanSearch, SearchCheck, SearchX,
-  User, UserCheck,
+  ListChecks, Loader2, Mail, MapPin, Phone, RefreshCw, ScanSearch, SearchCheck,
+  SearchX, User, UserCheck,
 } from "lucide-react";
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
@@ -14,7 +14,18 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
-import { errorDetail, formatDateTime, reviewStatusMeta, runCrossCheck } from "@/lib/api";
+import BusinessAffiliationList, {
+  AFFILIATION_SCOPE_NOTE,
+  MANUAL_BUSINESS_LOOKUP_LINKS,
+} from "@/components/BusinessAffiliationList";
+import {
+  errorDetail,
+  formatDateTime,
+  getBusinessRegistryStatus,
+  lookupBusinessAffiliations,
+  reviewStatusMeta,
+  runCrossCheck,
+} from "@/lib/api";
 
 const CSV_COLUMNS = [
   "name", "address", "phone", "email", "website",
@@ -235,6 +246,81 @@ const orderedFieldEntries = (fields) => {
       const bi = FIELD_ORDER.indexOf(b);
       return (ai === -1 ? FIELD_ORDER.length : ai) - (bi === -1 ? FIELD_ORDER.length : bi);
     });
+};
+
+const PERSON_NAME_SUFFIXES = new Set([
+  "jr", "sr", "ii", "iii", "iv", "md", "phd", "esq",
+]);
+
+const BUSINESS_ENTITY_TOKENS = new Set([
+  "llc", "llp", "lllp", "pllc", "pllp", "lp", "pc", "ps", "inc", "incorporated",
+  "corp", "corporation", "company", "co", "ltd", "limited", "dba", "enterprise",
+  "enterprises", "holdings", "group", "partners", "associates", "industries",
+  "services", "solutions", "systems", "supply", "store", "shops", "contracting",
+  "contractors", "construction", "roofing", "plumbing", "electric", "electrical",
+  "heating", "cooling", "hvac", "landscaping", "painting", "remodeling", "realty",
+  "properties", "property", "development", "developments", "builders", "building",
+  "restaurant", "salon", "cleaning", "flooring", "concrete", "fencing", "excavation",
+  "mechanical", "auto", "repair", "trucking", "logistics", "transport", "moving",
+  "storage", "rentals", "rental", "sales", "manufacturing", "distribution",
+]);
+
+/**
+ * Cross-check's free-text ``name`` is usually a business; only use it as a
+ * person name when it looks like one. An explicit owner_name is always used.
+ */
+const looksLikePersonName = (value) => {
+  const text = textOf(value).replace(/\s+/g, " ");
+  if (!text || text.length > 200) return false;
+  if (/[0-9@/\\]|&/.test(text)) return false;
+  if (/https?:|www\.|\.(com|net|org|biz|info)\b/i.test(text)) return false;
+  const rawTokens = text.split(/[\s,]+/).filter(Boolean);
+  if (rawTokens.length < 2 || rawTokens.length > 5) return false;
+  const tokens = rawTokens.map((token) => token.toLowerCase().replace(/[^a-z]/g, ""));
+  if (tokens.some((token) => BUSINESS_ENTITY_TOKENS.has(token))) return false;
+  const meaningful = tokens.filter(
+    (token) => token && !PERSON_NAME_SUFFIXES.has(token)
+  );
+  return meaningful.length >= 2 && meaningful.every((token) => token.length >= 1);
+};
+
+const clippedField = (value, limit) => textOf(value).slice(0, limit);
+
+/** Convert parsed cross-check inputs into the ad-hoc L&I lookup payload. */
+const affiliationPeopleFromInputs = (inputs) => {
+  const people = [];
+  asArray(inputs).forEach((input, position) => {
+    const item = input && typeof input === "object" ? input : {};
+    const fields = item.fields && typeof item.fields === "object" ? item.fields : {};
+    const ownerName = clippedField(fields.owner_name, 200);
+    const sourceName = clippedField(fields.name, 200);
+    const name = ownerName || (looksLikePersonName(sourceName) ? sourceName : "");
+    if (!name) return;
+    const numericIndex = Number(item.input_index);
+    const index =
+      Number.isInteger(numericIndex) && numericIndex >= 0 && numericIndex < 500
+        ? numericIndex
+        : position;
+    const person = {
+      index,
+      name,
+      phone: clippedField(fields.owner_phone || fields.phone, 50),
+      email: clippedField(fields.owner_email || fields.email, 320),
+      address: clippedField(fields.owner_address || fields.address, 300),
+    };
+    // When the row names a business separately from its owner, it can
+    // corroborate a name match. Never pass a person name as the business name.
+    const businessName = clippedField(
+      fields.business_name ||
+        (sourceName && sourceName !== name && !looksLikePersonName(sourceName)
+          ? sourceName
+          : ""),
+      300
+    );
+    if (businessName) person.business_name = businessName;
+    people.push(person);
+  });
+  return people;
 };
 
 const SHARED_GROUPS = [
@@ -699,13 +785,27 @@ export default function CrossCheckDialog({
   const [result, setResult] = useState(null);
   const [lastRun, setLastRun] = useState(null);
   const [showParsedInputs, setShowParsedInputs] = useState(false);
+  const [registryStatus, setRegistryStatus] = useState(null);
+  const [registryLoading, setRegistryLoading] = useState(false);
+  const [registryError, setRegistryError] = useState("");
+  const [affiliationsLoading, setAffiliationsLoading] = useState(false);
+  const [affiliationsError, setAffiliationsError] = useState("");
+  const [affiliationsResult, setAffiliationsResult] = useState(null);
   const requestIdRef = useRef(0);
+  const registryRequestIdRef = useRef(0);
+  const affiliationRequestIdRef = useRef(0);
 
   // Start every open with a clean form; ignore any in-flight response from a
   // previous dialog session via the request id guard.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      registryRequestIdRef.current += 1;
+      affiliationRequestIdRef.current += 1;
+      return;
+    }
     requestIdRef.current += 1;
+    registryRequestIdRef.current += 1;
+    affiliationRequestIdRef.current += 1;
     setText("");
     setScope("all");
     setRunning(false);
@@ -713,7 +813,38 @@ export default function CrossCheckDialog({
     setResult(null);
     setLastRun(null);
     setShowParsedInputs(false);
+    setRegistryStatus(null);
+    setRegistryLoading(false);
+    setRegistryError("");
+    setAffiliationsLoading(false);
+    setAffiliationsError("");
+    setAffiliationsResult(null);
   }, [open, currentJobId]);
+
+  const refreshRegistryStatus = useCallback(async () => {
+    const requestId = registryRequestIdRef.current + 1;
+    registryRequestIdRef.current = requestId;
+    setRegistryLoading(true);
+    setRegistryError("");
+    try {
+      const status = await getBusinessRegistryStatus();
+      if (registryRequestIdRef.current !== requestId) return;
+      setRegistryStatus(status && typeof status === "object" ? status : null);
+    } catch (err) {
+      if (registryRequestIdRef.current !== requestId) return;
+      setRegistryError(
+        errorDetail(err, "Could not check whether the L&I index is ready")
+      );
+      setRegistryStatus(null);
+    } finally {
+      if (registryRequestIdRef.current === requestId) setRegistryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    refreshRegistryStatus();
+  }, [open, currentJobId, refreshRegistryStatus]);
 
   const currentJobLabel = currentJob ? jobLabel(currentJob) : "";
   const canUseCurrentJob = Boolean(currentJobId);
@@ -729,11 +860,15 @@ export default function CrossCheckDialog({
     const runScopeLabel = effectiveScope === "current" ? currentScopeOptionLabel : "All jobs";
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
+    affiliationRequestIdRef.current += 1;
     setRunning(true);
     setError("");
     setResult(null);
     setLastRun(null);
     setShowParsedInputs(false);
+    setAffiliationsLoading(false);
+    setAffiliationsError("");
+    setAffiliationsResult(null);
     try {
       const data = await runCrossCheck(payload);
       if (requestIdRef.current !== requestId) return;
@@ -763,6 +898,8 @@ export default function CrossCheckDialog({
       // Invalidate any in-flight request so a late response cannot mutate the
       // reopened dialog; the open effect resets the form anyway.
       requestIdRef.current += 1;
+      registryRequestIdRef.current += 1;
+      affiliationRequestIdRef.current += 1;
       setRunning(false);
     }
     if (typeof onOpenChange === "function") onOpenChange(next);
@@ -806,6 +943,49 @@ export default function CrossCheckDialog({
 
   const scopeLabel = resolveScopeLabel(result, lastRun, currentJob);
   const generatedLabel = view?.generatedAt ? formatDateTime(view.generatedAt) : "";
+  const affiliationPeople = view ? affiliationPeopleFromInputs(view.inputs) : [];
+  const registryReady = Boolean(registryStatus?.ready);
+  const registryBusy = registryStatus?.sync?.status === "running";
+  const registrySource = affiliationsResult?.source || registryStatus?.source || null;
+  const businessSummary = affiliationsResult?.summary || {};
+  const businessResults = Array.isArray(affiliationsResult?.results)
+    ? affiliationsResult.results
+    : [];
+  const affiliationLookupDisabled =
+    affiliationsLoading ||
+    !registryReady ||
+    registryBusy ||
+    affiliationPeople.length === 0;
+
+  const runAffiliationLookup = async () => {
+    if (affiliationLookupDisabled) return;
+    const requestId = affiliationRequestIdRef.current + 1;
+    affiliationRequestIdRef.current = requestId;
+    setAffiliationsLoading(true);
+    setAffiliationsError("");
+    setAffiliationsResult(null);
+    try {
+      const data = await lookupBusinessAffiliations(affiliationPeople);
+      if (affiliationRequestIdRef.current !== requestId) return;
+      const safeData = data && typeof data === "object" ? data : {};
+      setAffiliationsResult(safeData);
+      const summary = safeData.summary || {};
+      toast.success(
+        `L&I lookup complete — ${numberOr(summary.matched, 0)} of ${numberOr(
+          summary.checked,
+          0
+        )} people checked have registered affiliations`
+      );
+    } catch (err) {
+      if (affiliationRequestIdRef.current !== requestId) return;
+      const message = errorDetail(err, "Could not check people against the L&I index");
+      setAffiliationsError(message);
+      toast.error(message);
+      refreshRegistryStatus();
+    } finally {
+      if (affiliationRequestIdRef.current === requestId) setAffiliationsLoading(false);
+    }
+  };
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
@@ -968,6 +1148,338 @@ export default function CrossCheckDialog({
                   )}
                 </p>
               </div>
+
+              <section
+                data-testid="cross-check-business-section"
+                className="rounded-sm border bg-card px-2.5 py-2.5 space-y-2"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <h3 className="flex items-center gap-1.5 text-[11px] font-heading font-semibold">
+                      <Building2 size={13} aria-hidden="true" />
+                      Business affiliations (WA L&amp;I)
+                    </h3>
+                    <p className="text-[10px] font-body leading-relaxed text-muted-foreground max-w-2xl">
+                      {AFFILIATION_SCOPE_NOTE}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={refreshRegistryStatus}
+                      disabled={registryLoading}
+                      data-testid="cross-check-business-status-btn"
+                      className="h-7 text-[11px]"
+                    >
+                      {registryLoading ? (
+                        <Loader2 size={11} className="mr-1 animate-spin" />
+                      ) : (
+                        <RefreshCw size={11} className="mr-1" />
+                      )}
+                      Refresh status
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={runAffiliationLookup}
+                      disabled={affiliationLookupDisabled}
+                      data-testid="cross-check-business-lookup-btn"
+                      className="h-auto min-h-7 py-1 text-[11px] whitespace-normal text-left"
+                    >
+                      {affiliationsLoading ? (
+                        <Loader2 size={11} className="mr-1 animate-spin" />
+                      ) : (
+                        <Building2 size={11} className="mr-1" />
+                      )}
+                      {affiliationsLoading
+                        ? "Looking up registered businesses..."
+                        : "Look up registered businesses for people"}
+                    </Button>
+                  </div>
+                </div>
+
+                {registrySource && (
+                  <p className="text-[10px] font-body text-muted-foreground leading-relaxed">
+                    Source:{" "}
+                    <span className="text-foreground">
+                      {registrySource.attribution ||
+                        "Washington State Department of Labor & Industries"}
+                    </span>
+                    {registrySource.license && (
+                      <>
+                        {" "}
+                        ·{" "}
+                        <a
+                          href={
+                            registrySource.license_url ||
+                            "https://opendatacommons.org/licenses/pddl/1-0/"
+                          }
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-primary hover:underline"
+                        >
+                          {registrySource.license}
+                        </a>
+                      </>
+                    )}
+                    {(registrySource.datasets || []).map((dataset, index) => (
+                      <Fragment key={dataset.id}>
+                        {" "}
+                        ·{" "}
+                        <a
+                          href={dataset.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-primary hover:underline"
+                        >
+                          {dataset.name} ({dataset.id})
+                        </a>
+                      </Fragment>
+                    ))}
+                  </p>
+                )}
+
+                <p
+                  data-testid="cross-check-business-eligible"
+                  className="text-[10px] font-body text-muted-foreground"
+                >
+                  {affiliationPeople.length} of {view.inputsCount} input
+                  {view.inputsCount === 1 ? "" : "s"} provide an owner name (or
+                  person-like name) usable for L&amp;I matching. Business-only rows
+                  are skipped.
+                </p>
+
+                {registryLoading && !registryStatus && (
+                  <p
+                    data-testid="cross-check-business-registry-loading"
+                    role="status"
+                    className="flex items-center gap-1.5 text-[11px] font-body text-muted-foreground"
+                  >
+                    <Loader2 size={12} className="animate-spin" />
+                    Checking whether the local L&amp;I contractor index is ready...
+                  </p>
+                )}
+
+                {registryError && (
+                  <div
+                    role="alert"
+                    data-testid="cross-check-business-registry-error"
+                    className="rounded-sm border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 font-body"
+                  >
+                    {registryError}
+                  </div>
+                )}
+
+                {!registryLoading && !registryError && registryStatus && !registryReady && (
+                  <p
+                    data-testid="cross-check-business-registry-unavailable"
+                    className="rounded-sm border border-sky-200 bg-sky-50 px-2.5 py-2 text-[11px] text-sky-900 font-body"
+                  >
+                    {registryBusy
+                      ? "The L&I contractor index is syncing. Try again when the sync finishes."
+                      : "The L&I contractor index is not synced yet. Open Owner & Business Lookup to sync it, then return here and refresh status."}
+                  </p>
+                )}
+
+                {affiliationsError && (
+                  <div
+                    role="alert"
+                    data-testid="cross-check-business-error"
+                    className="flex items-start gap-1.5 rounded-sm border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 font-body"
+                  >
+                    <AlertCircle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+                    <span className="break-words">{affiliationsError}</span>
+                  </div>
+                )}
+
+                {affiliationsResult && (
+                  <div
+                    data-testid="cross-check-business-results"
+                    className="space-y-2 border-t pt-2"
+                  >
+                    <div
+                      data-testid="cross-check-business-summary"
+                      className="rounded-sm border bg-muted/20 px-2 py-1.5 text-[10px] font-body space-y-0.5"
+                    >
+                      <p className="flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] leading-snug">
+                        <span className="inline-flex items-center gap-1 font-medium">
+                          <Building2 size={11} /> {numberOr(businessSummary.checked, 0)}{" "}
+                          checked
+                        </span>
+                        <span className="text-muted-foreground">·</span>
+                        <span>
+                          {numberOr(businessSummary.matched, 0)} with registered
+                          affiliations ({numberOr(businessSummary.corroborated, 0)}{" "}
+                          corroborated, {numberOr(businessSummary.name_only, 0)} name-only)
+                        </span>
+                        <span className="text-muted-foreground">·</span>
+                        <span>{numberOr(businessSummary.unmatched, 0)} no index match</span>
+                        <span className="text-muted-foreground">·</span>
+                        <span>
+                          {numberOr(businessSummary.skipped_no_name, 0)} skipped (no usable
+                          name)
+                        </span>
+                        <span className="text-muted-foreground">·</span>
+                        <span>{numberOr(businessSummary.affiliations, 0)} affiliations found</span>
+                      </p>
+                      <p className="flex flex-wrap gap-x-2 text-[9px] font-mono text-muted-foreground">
+                        {affiliationsResult.generated_at && (
+                          <span>
+                            Checked {formatDateTime(affiliationsResult.generated_at)}
+                          </span>
+                        )}
+                        {affiliationsResult.last_synced_at && (
+                          <span>
+                            · Index synced {formatDateTime(affiliationsResult.last_synced_at)}
+                          </span>
+                        )}
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {businessResults.map((entry, position) => {
+                        const person =
+                          entry && typeof entry === "object" ? entry : {};
+                        const numericIndex = Number(person.index);
+                        const index =
+                          Number.isInteger(numericIndex) && numericIndex >= 0
+                            ? numericIndex
+                            : position;
+                        const checked = person.checked === true;
+                        const matched = checked && person.matched === true;
+                        const affiliations = Array.isArray(person.affiliations)
+                          ? person.affiliations
+                          : [];
+                        const total = numberOr(person.total, affiliations.length);
+                        const corroboratedCount = numberOr(
+                          person.corroborated_count,
+                          0
+                        );
+                        const nameOnlyCount = numberOr(person.name_only_count, 0);
+                        return (
+                          <div
+                            key={`${index}-${position}`}
+                            data-testid={`cross-check-business-person-${index}`}
+                            className="rounded-sm border bg-background p-2 space-y-1.5"
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="inline-flex items-center gap-1 text-[11px] font-body font-medium">
+                                <User size={11} aria-hidden="true" />
+                                {textOf(person.name) || "Unnamed person"}
+                              </span>
+                              <span className="text-[9px] font-mono text-muted-foreground">
+                                Input #{index + 1}
+                              </span>
+                              {!checked ? (
+                                <span
+                                  className={cn(
+                                    BADGE_BASE,
+                                    "border-slate-500/40 bg-slate-500/10 text-slate-700 dark:text-slate-300"
+                                  )}
+                                >
+                                  Not checked
+                                </span>
+                              ) : matched ? (
+                                <span
+                                  className={cn(
+                                    BADGE_BASE,
+                                    person.corroborated
+                                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                                      : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-400"
+                                  )}
+                                >
+                                  {total} affiliation{total === 1 ? "" : "s"}
+                                  {person.corroborated ? " · corroborated" : " · name-only"}
+                                </span>
+                              ) : (
+                                <span
+                                  className={cn(
+                                    BADGE_BASE,
+                                    "border-slate-500/40 bg-slate-500/10 text-slate-700 dark:text-slate-300"
+                                  )}
+                                >
+                                  No L&amp;I index match
+                                </span>
+                              )}
+                            </div>
+
+                            {!checked ? (
+                              <p
+                                data-testid={`cross-check-business-unchecked-${index}`}
+                                className="text-[11px] font-body text-muted-foreground"
+                              >
+                                {person.reason === "name_not_matchable"
+                                  ? "Not checked: the owner name could not be normalized for matching."
+                                  : "Not checked: no usable person name was found for this input."}
+                              </p>
+                            ) : !matched ? (
+                              <p
+                                data-testid={`cross-check-business-none-${index}`}
+                                className="text-[11px] font-body text-muted-foreground leading-relaxed"
+                              >
+                                No L&amp;I contractor index match for this person. This is
+                                not proof that they own no business; automatic coverage is
+                                limited to registered Washington contractor licenses.
+                              </p>
+                            ) : (
+                              <>
+                                {(corroboratedCount > 0 || nameOnlyCount > 0) && (
+                                  <p className="text-[10px] font-body text-muted-foreground">
+                                    {corroboratedCount} corroborated (phone, address, or
+                                    business corroboration) · {nameOnlyCount} name-only
+                                    candidate{nameOnlyCount === 1 ? "" : "s"}
+                                  </p>
+                                )}
+                                {nameOnlyCount > 0 && (
+                                  <p className="text-[10px] font-body text-amber-800 dark:text-amber-400">
+                                    Name-only candidates are not corroborated. Confirm
+                                    identity and ownership before relying on them.
+                                  </p>
+                                )}
+                                <BusinessAffiliationList
+                                  affiliations={affiliations}
+                                  testIdPrefix={`cross-check-affiliation-${index}`}
+                                />
+                                {person.affiliations_truncated && (
+                                  <p className="text-[10px] font-body text-muted-foreground">
+                                    Showing the first {affiliations.length} of {total}{" "}
+                                    registered affiliations.
+                                  </p>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div
+                  data-testid="cross-check-business-manual-links"
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t pt-2 text-[10px] font-body"
+                >
+                  <span className="text-muted-foreground">
+                    Manual links only (never automated):
+                  </span>
+                  {MANUAL_BUSINESS_LOOKUP_LINKS.map((link) => (
+                    <a
+                      key={link.url}
+                      href={link.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={link.name}
+                      className="inline-flex items-center gap-1 text-primary hover:underline"
+                    >
+                      {link.shortLabel}
+                      <ExternalLink size={10} aria-hidden="true" />
+                    </a>
+                  ))}
+                </div>
+              </section>
 
               {view.matchedInputs === 0 && (
                 <div

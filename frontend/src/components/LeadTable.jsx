@@ -857,7 +857,12 @@ export default function LeadTable({
   return (
     <div className="flex flex-col h-full">
       {/* Filter Bar */}
-      <div className="flex items-center gap-2 px-4 py-2 border-b bg-background flex-wrap" data-testid="filter-bar">
+        <div
+          className="flex items-center gap-2 px-4 py-2 border-b bg-background flex-wrap"
+          data-testid="filter-bar"
+          role="toolbar"
+          aria-label="Lead table toolbar"
+        >
         <div className="relative flex-1 min-w-[200px] max-w-[300px]">
           <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <Input

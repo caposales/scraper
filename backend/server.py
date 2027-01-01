@@ -30,6 +30,20 @@ import hashlib
 import secrets
 import resend
 from svix.webhooks import Webhook
+from owner_data import (
+    MAX_IMPORT_BYTES,
+    MAX_IMPORT_ROWS,
+    OWNER_FIELD_ORDER,
+    OWNER_FIELD_LIMITS,
+    OwnerDataError,
+    filter_owner_records,
+    match_owner_records,
+    owner_name_keys,
+    parse_owner_spreadsheet,
+    public_owner_record,
+    sort_owner_records,
+)
+import business_registry
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -46,6 +60,7 @@ if RESEND_API_KEY:
     resend.api_key = RESEND_API_KEY
 
 RESEND_WEBHOOK_SECRET = os.environ.get('RESEND_WEBHOOK_SECRET', '')
+WA_OPEN_DATA_APP_TOKEN = os.environ.get('WA_OPEN_DATA_APP_TOKEN', '').strip()
 REVIEW_PROVIDER_URL = os.environ.get('REVIEW_PROVIDER_URL', '').strip()
 REVIEW_PROVIDER_API_KEY = os.environ.get('REVIEW_PROVIDER_API_KEY', '').strip()
 REVIEW_PROVIDER_NAME = os.environ.get('REVIEW_PROVIDER_NAME', '').strip()
@@ -57,6 +72,7 @@ OUTREACH_REPLY_TO = os.environ.get('OUTREACH_REPLY_TO', '').strip()
 
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
+_business_registry_sync_task = None
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -9487,6 +9503,1395 @@ async def get_lead_history(lead_id: str, limit: int = 100):
     return {"lead_id": lead_id, "events": events, "total": total}
 
 
+# ---------------------------------------------------------------------------
+# Owner & Business Lookup (imported owner records + LeadHunter cross-match)
+# ---------------------------------------------------------------------------
+
+_OWNER_DATASET_PUBLIC_KEYS = (
+    "id",
+    "name",
+    "filename",
+    "format",
+    "record_count",
+    "fields",
+    "source_columns",
+    "ignored_columns",
+    "created_at",
+)
+
+
+def _owner_dataset_payload(dataset):
+    return {
+        key: dataset.get(key)
+        for key in _OWNER_DATASET_PUBLIC_KEYS
+        if key in dataset
+    }
+
+
+BUSINESS_REGISTRY_PAGE_SIZE = 50_000
+BUSINESS_LOOKUP_KEY_BATCH = 500
+_BUSINESS_MATCH_MODES = (
+    "all",
+    "matched",
+    "corroborated",
+    "unmatched",
+    "unchecked",
+)
+
+
+class OwnerBusinessLookupRequest(BaseModel):
+    dataset_id: Optional[str] = ""
+
+
+class BusinessRegistryPerson(BaseModel):
+    index: Optional[int] = None
+    name: Optional[str] = ""
+    business_name: Optional[str] = ""
+    phone: Optional[str] = ""
+    email: Optional[str] = ""
+    address: Optional[str] = ""
+    city: Optional[str] = ""
+    state: Optional[str] = ""
+    zip: Optional[str] = ""
+
+
+class BusinessRegistryLookupRequest(BaseModel):
+    people: list[BusinessRegistryPerson]
+
+
+def _business_registry_default_sync():
+    return {
+        "status": "not_synced",
+        "phase": "",
+        "message": "",
+        "generation": "",
+        "rows_fetched": 0,
+        "rows_total": 0,
+        "datasets": {
+            "general": {"rows_fetched": 0, "rows_total": 0},
+            "principals": {"rows_fetched": 0, "rows_total": 0},
+        },
+        "error": "",
+        "started_at": "",
+        "finished_at": "",
+    }
+
+
+def _business_registry_new_sync(generation, now):
+    sync = _business_registry_default_sync()
+    sync.update(
+        {
+            "status": "running",
+            "phase": "starting",
+            "message": "Starting the Washington L&I registry sync",
+            "generation": generation,
+            "started_at": now,
+        }
+    )
+    return sync
+
+
+def _business_registry_public_status(state):
+    data = state if isinstance(state, dict) else {}
+    sync = data.get("sync") if isinstance(data.get("sync"), dict) else {}
+    status = str(sync.get("status") or "not_synced")
+    if status not in ("not_synced", "running", "synced", "error"):
+        status = "error"
+    active_generation = str(data.get("active_generation") or "")
+    # The previous active generation stays usable after a failed refresh, but
+    # never while another sync is actively rebuilding the index.
+    ready = bool(active_generation) and status != "running"
+    datasets = sync.get("datasets") if isinstance(sync.get("datasets"), dict) else {}
+
+    def _progress(dataset_name):
+        item = datasets.get(dataset_name)
+        item = item if isinstance(item, dict) else {}
+        return {
+            "rows_fetched": int(item.get("rows_fetched") or 0),
+            "rows_total": int(item.get("rows_total") or 0),
+        }
+
+    return {
+        "id": business_registry.REGISTRY_ID,
+        "ready": ready,
+        "active_generation": active_generation,
+        "last_synced_at": str(data.get("last_synced_at") or ""),
+        "source_updated_at": str(data.get("source_updated_at") or ""),
+        "counts": dict(data.get("counts") or {}),
+        "source": business_registry.public_registry_source(),
+        "sync": {
+            "status": status,
+            "phase": str(sync.get("phase") or ""),
+            "message": str(sync.get("message") or ""),
+            "generation": str(sync.get("generation") or ""),
+            "rows_fetched": int(sync.get("rows_fetched") or 0),
+            "rows_total": int(sync.get("rows_total") or 0),
+            "datasets": {
+                "general": _progress("general"),
+                "principals": _progress("principals"),
+            },
+            "error": str(sync.get("error") or ""),
+            "started_at": str(sync.get("started_at") or ""),
+            "finished_at": str(sync.get("finished_at") or ""),
+        },
+    }
+
+
+async def _read_business_registry_state():
+    collection = getattr(db, "business_registry_state", None)
+    if collection is None:
+        return None
+    try:
+        return await collection.find_one(
+            {"id": business_registry.REGISTRY_ID}, {"_id": 0}
+        )
+    except Exception as exc:
+        logger.warning("Could not read business registry state: %s", exc)
+        return None
+
+
+async def _business_registry_status_payload():
+    return _business_registry_public_status(await _read_business_registry_state())
+
+
+def _business_registry_availability_error(state):
+    """Return a user-safe 409 message when the local index cannot be queried."""
+    data = state if isinstance(state, dict) else {}
+    sync = data.get("sync") if isinstance(data.get("sync"), dict) else {}
+    status = str(sync.get("status") or "not_synced")
+    active_generation = str(data.get("active_generation") or "")
+    if status == "running":
+        if active_generation:
+            return (
+                "The business registry is refreshing. Try again when the sync finishes."
+            )
+        return "The business registry is syncing for the first time. Try again when it finishes."
+    if not active_generation:
+        if status == "error":
+            return (
+                "The business registry has not been synced successfully. "
+                "Retry the registry sync in Owner & Business Lookup."
+            )
+        return (
+            "The business registry has not been synced yet. "
+            "Sync the registry in Owner & Business Lookup first."
+        )
+    return None
+
+
+def _business_registry_fetch_json(url):
+    return business_registry.fetch_json(
+        url, app_token=WA_OPEN_DATA_APP_TOKEN
+    )
+
+
+async def _business_registry_fetch_count(dataset_id):
+    return await asyncio.to_thread(
+        business_registry.fetch_socrata_count,
+        dataset_id,
+        _business_registry_fetch_json,
+    )
+
+
+async def _business_registry_fetch_page(dataset_id, select_fields, offset, page_size):
+    url = business_registry.build_page_url(
+        dataset_id, select_fields, limit=page_size, offset=offset
+    )
+    rows = await asyncio.to_thread(_business_registry_fetch_json, url)
+    if not isinstance(rows, list):
+        raise business_registry.BusinessRegistryError(
+            "Washington open data returned an unexpected row payload."
+        )
+    return rows
+
+
+async def _business_registry_fetch_source_updated_at():
+    stamps = []
+    for dataset_id in (
+        business_registry.GENERAL_DATASET_ID,
+        business_registry.PRINCIPAL_DATASET_ID,
+    ):
+        try:
+            metadata = await asyncio.to_thread(
+                business_registry.fetch_dataset_metadata,
+                dataset_id,
+                _business_registry_fetch_json,
+            )
+            stamp = business_registry.metadata_updated_at(metadata)
+            if stamp:
+                stamps.append(stamp)
+        except Exception as exc:
+            logger.warning(
+                "Could not read source metadata for open-data dataset %s: %s",
+                dataset_id,
+                exc,
+            )
+    return max(stamps) if stamps else ""
+
+
+async def _business_registry_set_progress(
+    generation,
+    *,
+    phase,
+    message,
+    general_fetched,
+    general_total,
+    principal_fetched,
+    principal_total,
+):
+    collection = getattr(db, "business_registry_state", None)
+    if collection is None:
+        return
+    await collection.update_one(
+        {"id": business_registry.REGISTRY_ID, "sync.generation": generation},
+        {
+            "$set": {
+                "sync.phase": phase,
+                "sync.message": message,
+                "sync.rows_fetched": int(general_fetched) + int(principal_fetched),
+                "sync.rows_total": int(general_total) + int(principal_total),
+                "sync.datasets.general.rows_fetched": int(general_fetched),
+                "sync.datasets.general.rows_total": int(general_total),
+                "sync.datasets.principals.rows_fetched": int(principal_fetched),
+                "sync.datasets.principals.rows_total": int(principal_total),
+            }
+        },
+    )
+
+
+async def _insert_business_registry_affiliations(documents):
+    if not documents:
+        return
+    collection = getattr(db, "business_registry_affiliations", None)
+    if collection is None:
+        raise business_registry.BusinessRegistryError(
+            "Business registry storage is unavailable."
+        )
+    insert_many = getattr(collection, "insert_many", None)
+    if insert_many is not None:
+        for start in range(0, len(documents), 1000):
+            await insert_many(documents[start : start + 1000], ordered=False)
+        return
+    for document in documents:
+        await collection.insert_one(document)
+
+
+async def _claim_business_registry_sync():
+    """Atomically mark a new sync as running, preserving the active index."""
+    state_collection = getattr(db, "business_registry_state", None)
+    affiliations_collection = getattr(db, "business_registry_affiliations", None)
+    if state_collection is None or affiliations_collection is None:
+        raise HTTPException(
+            status_code=500, detail="Business registry storage is unavailable"
+        )
+    generation = uuid.uuid4().hex
+    now = _now_iso()
+    sync = _business_registry_new_sync(generation, now)
+    # Update an existing state document atomically. Only create a state document
+    # when none exists; the unique id index resolves a simultaneous first start.
+    result = await state_collection.update_one(
+        {
+            "id": business_registry.REGISTRY_ID,
+            "sync.status": {"$ne": "running"},
+        },
+        {"$set": {"id": business_registry.REGISTRY_ID, "sync": sync}},
+    )
+    if int(getattr(result, "matched_count", 0) or 0):
+        return generation
+    existing = await state_collection.find_one(
+        {"id": business_registry.REGISTRY_ID}, {"_id": 0, "id": 1}
+    )
+    if existing:
+        return None
+    try:
+        await state_collection.insert_one(
+            {
+                "id": business_registry.REGISTRY_ID,
+                "active_generation": None,
+                "last_synced_at": "",
+                "counts": {},
+                "source_updated_at": "",
+                "sync": sync,
+            }
+        )
+    except Exception as exc:
+        if exc.__class__.__name__ == "DuplicateKeyError":
+            return None
+        raise
+    return generation
+
+
+async def _run_business_registry_sync(generation):
+    """Fetch both official datasets, build a new index, then swap it in."""
+    state_collection = getattr(db, "business_registry_state", None)
+    affiliations_collection = getattr(db, "business_registry_affiliations", None)
+    page_size = max(1, int(BUSINESS_REGISTRY_PAGE_SIZE))
+    general_total = 0
+    principal_total = 0
+    general_fetched = 0
+    principal_fetched = 0
+    affiliations_written = 0
+    active_written = 0
+    started = _now_iso()
+    fetched_at = started
+    try:
+        if state_collection is None or affiliations_collection is None:
+            raise business_registry.BusinessRegistryError(
+                "Business registry storage is unavailable."
+            )
+        general_total = await _business_registry_fetch_count(
+            business_registry.GENERAL_DATASET_ID
+        )
+        principal_total = await _business_registry_fetch_count(
+            business_registry.PRINCIPAL_DATASET_ID
+        )
+        await _business_registry_set_progress(
+            generation,
+            phase="general",
+            message="Fetching L&I contractor license data",
+            general_fetched=0,
+            general_total=general_total,
+            principal_fetched=0,
+            principal_total=principal_total,
+        )
+
+        general_rows = []
+        offset = 0
+        while True:
+            chunk = await _business_registry_fetch_page(
+                business_registry.GENERAL_DATASET_ID,
+                business_registry.GENERAL_SELECT,
+                offset,
+                page_size,
+            )
+            general_rows.extend(chunk)
+            general_fetched = len(general_rows)
+            await _business_registry_set_progress(
+                generation,
+                phase="general",
+                message="Fetching L&I contractor license data",
+                general_fetched=general_fetched,
+                general_total=general_total,
+                principal_fetched=0,
+                principal_total=principal_total,
+            )
+            if len(chunk) < page_size:
+                break
+            offset += len(chunk)
+
+        general_docs = business_registry.general_affiliation_docs(
+            general_rows, generation, fetched_at
+        )
+        general_maps = business_registry.general_lookup_maps(general_rows)
+        await _insert_business_registry_affiliations(general_docs)
+        affiliations_written += len(general_docs)
+        active_written += sum(1 for doc in general_docs if doc.get("active"))
+        del general_docs
+        del general_rows
+
+        await _business_registry_set_progress(
+            generation,
+            phase="principals",
+            message="Fetching L&I contractor principal data and joining license details",
+            general_fetched=general_fetched,
+            general_total=general_total,
+            principal_fetched=0,
+            principal_total=principal_total,
+        )
+        offset = 0
+        while True:
+            chunk = await _business_registry_fetch_page(
+                business_registry.PRINCIPAL_DATASET_ID,
+                business_registry.PRINCIPAL_SELECT,
+                offset,
+                page_size,
+            )
+            principal_fetched += len(chunk)
+            principal_docs = business_registry.principal_affiliation_docs(
+                chunk, general_maps, generation, fetched_at
+            )
+            await _insert_business_registry_affiliations(principal_docs)
+            affiliations_written += len(principal_docs)
+            active_written += sum(1 for doc in principal_docs if doc.get("active"))
+            del principal_docs
+            if len(chunk) < page_size:
+                break
+            offset += len(chunk)
+            await _business_registry_set_progress(
+                generation,
+                phase="principals",
+                message="Fetching L&I contractor principal data and joining license details",
+                general_fetched=general_fetched,
+                general_total=general_total,
+                principal_fetched=principal_fetched,
+                principal_total=principal_total,
+            )
+
+        source_updated_at = await _business_registry_fetch_source_updated_at()
+        await _business_registry_set_progress(
+            generation,
+            phase="activating",
+            message="Activating the new registry index",
+            general_fetched=general_fetched,
+            general_total=general_total,
+            principal_fetched=principal_fetched,
+            principal_total=principal_total,
+        )
+        finished = _now_iso()
+        counts = {
+            "general_rows": general_fetched,
+            "principal_rows": principal_fetched,
+            "source_rows": general_fetched + principal_fetched,
+            "affiliations": affiliations_written,
+            "active_affiliations": active_written,
+        }
+        activation = await state_collection.update_one(
+            {
+                "id": business_registry.REGISTRY_ID,
+                "sync.generation": generation,
+            },
+            {
+                "$set": {
+                    "active_generation": generation,
+                    "last_synced_at": finished,
+                    "source_updated_at": source_updated_at,
+                    "counts": counts,
+                    "sync.status": "synced",
+                    "sync.phase": "complete",
+                    "sync.message": "The business registry index is ready",
+                    "sync.error": "",
+                    "sync.finished_at": finished,
+                    "sync.rows_fetched": general_fetched + principal_fetched,
+                    "sync.rows_total": general_total + principal_total,
+                    "sync.datasets.general.rows_fetched": general_fetched,
+                    "sync.datasets.general.rows_total": general_total,
+                    "sync.datasets.principals.rows_fetched": principal_fetched,
+                    "sync.datasets.principals.rows_total": principal_total,
+                }
+            },
+        )
+        if not int(getattr(activation, "matched_count", 0) or 0):
+            raise business_registry.BusinessRegistryError(
+                "The registry sync state changed before the new index could be activated."
+            )
+    except Exception as exc:
+        safe_message = (
+            str(exc)
+            if isinstance(exc, business_registry.BusinessRegistryError)
+            else "Business registry sync failed. Check the backend logs and retry."
+        )
+        if isinstance(exc, business_registry.BusinessRegistryError):
+            logger.warning("Business registry sync failed: %s", safe_message)
+        else:
+            logger.exception("Business registry sync failed")
+        try:
+            await affiliations_collection.delete_many({"generation": generation})
+        except Exception:
+            logger.warning(
+                "Could not clean up the failed business registry generation",
+                exc_info=True,
+            )
+        try:
+            await state_collection.update_one(
+                {
+                    "id": business_registry.REGISTRY_ID,
+                    "sync.generation": generation,
+                },
+                {
+                    "$set": {
+                        "sync.status": "error",
+                        "sync.phase": "failed",
+                        "sync.message": "The registry sync failed",
+                        "sync.error": safe_message[:400],
+                        "sync.finished_at": _now_iso(),
+                    }
+                },
+            )
+        except Exception:
+            logger.warning(
+                "Could not mark the interrupted business registry sync as failed",
+                exc_info=True,
+            )
+        return
+
+    # The new generation is active. Old-generation cleanup is best-effort: an
+    # orphaned old generation is harmless because every lookup filters by the
+    # active generation.
+    try:
+        await affiliations_collection.delete_many(
+            {"generation": {"$ne": generation}}
+        )
+    except Exception:
+        logger.warning(
+            "Could not delete old business registry generations after activation",
+            exc_info=True,
+        )
+    await record_audit_event(
+        "business_registry.synced",
+        (
+            f"Synced the Washington L&I business registry index "
+            f"({affiliations_written} affiliations from "
+            f"{general_fetched + principal_fetched} source rows)"
+        ),
+        entity_type="business_registry",
+        entity_id=business_registry.REGISTRY_ID,
+        details={
+            "generation": generation,
+            "counts": counts,
+            "source_updated_at": source_updated_at,
+        },
+    )
+
+
+async def _recover_interrupted_business_registry_sync():
+    """Clear a stale running marker left by a backend restart."""
+    state_collection = getattr(db, "business_registry_state", None)
+    if state_collection is None:
+        return 0
+    state = await state_collection.find_one(
+        {"id": business_registry.REGISTRY_ID}, {"_id": 0}
+    )
+    if not state:
+        return 0
+    sync = state.get("sync") if isinstance(state.get("sync"), dict) else {}
+    if sync.get("status") != "running":
+        return 0
+    generation = str(sync.get("generation") or "")
+    active_generation = str(state.get("active_generation") or "")
+    affiliations_collection = getattr(
+        db, "business_registry_affiliations", None
+    )
+    if (
+        affiliations_collection is not None
+        and generation
+        and generation != active_generation
+    ):
+        try:
+            await affiliations_collection.delete_many({"generation": generation})
+        except Exception:
+            logger.warning(
+                "Could not remove the interrupted registry generation",
+                exc_info=True,
+            )
+    await state_collection.update_one(
+        {"id": business_registry.REGISTRY_ID, "sync.generation": generation},
+        {
+            "$set": {
+                "sync.status": "error",
+                "sync.phase": "interrupted",
+                "sync.message": "The registry sync was interrupted by a restart",
+                "sync.error": (
+                    "The last registry sync was interrupted by a backend restart. "
+                    "The previously active index remains available if one was completed."
+                ),
+                "sync.finished_at": _now_iso(),
+            }
+        },
+    )
+    return 1
+
+
+@api_router.get("/business-registry/status")
+async def get_business_registry_status():
+    """Return registry provenance, readiness, counts, and sync progress."""
+    return await _business_registry_status_payload()
+
+
+@api_router.post("/business-registry/sync", status_code=202)
+async def sync_business_registry():
+    """Start a background rebuild of the local WA L&I affiliation index."""
+    global _business_registry_sync_task
+    generation = await _claim_business_registry_sync()
+    if not generation:
+        raise HTTPException(
+            status_code=409, detail="A business registry sync is already running"
+        )
+    task = asyncio.create_task(_run_business_registry_sync(generation))
+
+    def _clear_task(done):
+        global _business_registry_sync_task
+        if _business_registry_sync_task is done:
+            _business_registry_sync_task = None
+        try:
+            done.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("Business registry sync task ended unexpectedly")
+
+    _business_registry_sync_task = task
+    task.add_done_callback(_clear_task)
+    return {
+        "started": True,
+        "generation": generation,
+        "status": await _business_registry_status_payload(),
+    }
+
+
+def _business_registry_chunks(values, size=BUSINESS_LOOKUP_KEY_BATCH):
+    values = list(values)
+    size = max(1, int(size))
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
+
+
+def _person_from_registry_record(record):
+    return {
+        "name": record.get("name") or "",
+        "business_name": record.get("business_name") or "",
+        "phone": record.get("phone") or record.get("phone_norm") or "",
+        "email": record.get("email") or record.get("email_norm") or "",
+        "address": record.get("address") or record.get("address_norm") or "",
+        "city": record.get("city") or "",
+        "state": record.get("state") or "",
+        "zip": record.get("zip") or "",
+    }
+
+
+async def _match_people_against_registry(people, generation):
+    """Collect name-key candidates once, then score each person in memory."""
+    affiliations_collection = getattr(
+        db, "business_registry_affiliations", None
+    )
+    if affiliations_collection is None:
+        raise HTTPException(
+            status_code=500, detail="Business registry storage is unavailable"
+        )
+    people_keys = []
+    wanted_keys = set()
+    for person in people or []:
+        keys = owner_name_keys((person or {}).get("name"))
+        people_keys.append(keys)
+        wanted_keys.update(keys)
+
+    key_index = {}
+    for chunk in _business_registry_chunks(sorted(wanted_keys)):
+        chunk_set = set(chunk)
+        documents = await affiliations_collection.find(
+            {
+                "generation": generation,
+                "name_keys": {"$in": chunk},
+            },
+            {"_id": 0},
+        ).to_list(None)
+        for document in documents or []:
+            for key in document.get("name_keys") or []:
+                if key in chunk_set:
+                    key_index.setdefault(key, []).append(document)
+
+    results = []
+    for person, keys in zip(people or [], people_keys):
+        candidates = {}
+        for key in keys:
+            for document in key_index.get(key, []) or []:
+                identity = document.get("id") or id(document)
+                candidates[identity] = document
+        results.append(
+            business_registry.match_person(person, list(candidates.values()))
+        )
+    return results
+
+
+async def _upsert_owner_business_affiliations(documents):
+    if not documents:
+        return
+    collection = getattr(db, "owner_business_affiliations", None)
+    if collection is None:
+        raise HTTPException(
+            status_code=500, detail="Owner business lookup storage is unavailable"
+        )
+    bulk_write = getattr(collection, "bulk_write", None)
+    if bulk_write is not None:
+        from pymongo import UpdateOne
+
+        for start in range(0, len(documents), 1000):
+            chunk = documents[start : start + 1000]
+            operations = [
+                UpdateOne(
+                    {"record_id": document["record_id"]},
+                    {"$set": document},
+                    upsert=True,
+                )
+                for document in chunk
+            ]
+            await bulk_write(operations, ordered=False)
+        return
+    for document in documents:
+        await collection.update_one(
+            {"record_id": document["record_id"]},
+            {"$set": document},
+            upsert=True,
+        )
+
+
+def _business_summary(records, matches_by_record):
+    checked = matched = corroborated = name_only = 0
+    for record in records or []:
+        entry = (matches_by_record or {}).get(record.get("id"))
+        if not entry or not entry.get("checked", True):
+            continue
+        checked += 1
+        total = int(entry.get("total") or 0)
+        corroborated_count = int(entry.get("corroborated_count") or 0)
+        if total > 0:
+            matched += 1
+            if corroborated_count > 0:
+                corroborated += 1
+            else:
+                name_only += 1
+    return {
+        "business_checked": checked,
+        "business_matched": matched,
+        "business_corroborated": corroborated,
+        "business_name_only": name_only,
+        "business_unmatched": checked - matched,
+        "business_unchecked": len(records or []) - checked,
+    }
+
+
+@api_router.get("/owner-data/datasets")
+async def list_owner_datasets():
+    """List imported owner datasets (newest first). Raw files are never stored."""
+    collection = getattr(db, "owner_datasets", None)
+    datasets = []
+    if collection is not None:
+        datasets = await collection.find({}, {"_id": 0}).to_list(None)
+    datasets.sort(
+        key=lambda item: (item.get("created_at") or "", item.get("id") or ""),
+        reverse=True,
+    )
+    return {"datasets": [_owner_dataset_payload(item) for item in datasets]}
+
+
+@api_router.post("/owner-data/import")
+async def import_owner_data(
+    request: Request,
+    filename: str = "",
+    name: Optional[str] = "",
+):
+    """Import an .xlsx (first visible worksheet) or .csv of owner/contact records."""
+    filename = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not filename:
+        raise HTTPException(status_code=400, detail="Choose an .xlsx or .csv file to import")
+    ext = Path(filename).suffix.lower()
+    if ext not in (".xlsx", ".csv"):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file type. Upload an .xlsx workbook or a .csv file.",
+        )
+    chunks = []
+    total_bytes = 0
+    try:
+        async for chunk in request.stream():
+            total_bytes += len(chunk)
+            if total_bytes > MAX_IMPORT_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        "File is too large. Imports are limited to "
+                        f"{MAX_IMPORT_BYTES // (1024 * 1024)} MB."
+                    ),
+                )
+            if chunk:
+                chunks.append(chunk)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail="Could not read the uploaded file"
+        ) from exc
+    raw = b"".join(chunks)
+    if not raw:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+    try:
+        parsed = parse_owner_spreadsheet(raw, filename)
+    except OwnerDataError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    datasets_collection = getattr(db, "owner_datasets", None)
+    records_collection = getattr(db, "owner_records", None)
+    if datasets_collection is None or records_collection is None:
+        raise HTTPException(status_code=500, detail="Owner data storage is unavailable")
+
+    dataset_id = str(uuid.uuid4())
+    default_name = Path(filename).stem.replace("_", " ").strip() or "Owner dataset"
+    dataset_name = (str(name or "").strip() or default_name)[:120]
+    dataset = {
+        "id": dataset_id,
+        "name": dataset_name,
+        "filename": filename,
+        "format": parsed.get("format") or ext.lstrip("."),
+        "record_count": len(parsed["records"]),
+        "fields": parsed["fields"],
+        "source_columns": parsed["source_columns"],
+        "ignored_columns": parsed["ignored_columns"],
+        "created_at": _now_iso(),
+        "skipped_rows": parsed.get("skipped_rows", 0),
+    }
+    record_docs = []
+    for index, record in enumerate(parsed["records"], start=1):
+        document = dict(record)
+        document["id"] = f"{dataset_id}-{index}"
+        document["dataset_id"] = dataset_id
+        document["seq"] = index
+        record_docs.append(document)
+
+    try:
+        await datasets_collection.insert_one(dict(dataset))
+        insert_many = getattr(records_collection, "insert_many", None)
+        if insert_many is not None:
+            for start in range(0, len(record_docs), 1000):
+                await insert_many(record_docs[start : start + 1000], ordered=False)
+        else:
+            for document in record_docs:
+                await records_collection.insert_one(document)
+    except Exception:
+        try:
+            await records_collection.delete_many({"dataset_id": dataset_id})
+        except Exception:
+            pass
+        try:
+            await datasets_collection.delete_one({"id": dataset_id})
+        except Exception:
+            pass
+        logger.exception("Could not store imported owner dataset")
+        raise HTTPException(
+            status_code=500, detail="Could not save the imported owner records"
+        )
+
+    await record_audit_event(
+        "owner_data.imported",
+        f"Imported {len(record_docs)} owner records into {dataset_name}",
+        entity_type="owner_dataset",
+        entity_id=dataset_id,
+        details={
+            "record_count": len(record_docs),
+            "format": dataset["format"],
+            "ignored_column_count": len(dataset["ignored_columns"]),
+        },
+    )
+    return {
+        "dataset": _owner_dataset_payload(dataset),
+        "imported": len(record_docs),
+        "skipped_rows": dataset["skipped_rows"],
+    }
+
+
+@api_router.delete("/owner-data/datasets/{dataset_id}")
+async def delete_owner_dataset(dataset_id: str):
+    """Delete an imported owner dataset and all of its records."""
+    dataset_id = (dataset_id or "").strip()
+    datasets_collection = getattr(db, "owner_datasets", None)
+    existing = None
+    if datasets_collection is not None:
+        existing = await datasets_collection.find_one(
+            {"id": dataset_id}, {"_id": 0, "id": 1, "name": 1}
+        )
+    if not existing:
+        raise HTTPException(status_code=404, detail="Dataset not found")
+    deleted_records = 0
+    records_collection = getattr(db, "owner_records", None)
+    if records_collection is not None:
+        try:
+            result = await records_collection.delete_many({"dataset_id": dataset_id})
+            deleted_records = int(getattr(result, "deleted_count", 0) or 0)
+        except Exception:
+            logger.exception("Could not delete owner records for dataset %s", dataset_id)
+            raise HTTPException(
+                status_code=500, detail="Could not delete the owner dataset"
+            )
+    deleted_business_affiliations = 0
+    business_collection = getattr(db, "owner_business_affiliations", None)
+    if business_collection is not None:
+        try:
+            result = await business_collection.delete_many(
+                {"dataset_id": dataset_id}
+            )
+            deleted_business_affiliations = int(
+                getattr(result, "deleted_count", 0) or 0
+            )
+        except Exception:
+            logger.exception(
+                "Could not delete business affiliations for dataset %s", dataset_id
+            )
+            raise HTTPException(
+                status_code=500, detail="Could not delete the owner dataset"
+            )
+    try:
+        await datasets_collection.delete_one({"id": dataset_id})
+    except Exception:
+        logger.exception("Could not delete owner dataset metadata %s", dataset_id)
+        raise HTTPException(status_code=500, detail="Could not delete the owner dataset")
+    await record_audit_event(
+        "owner_data.deleted",
+        f"Deleted owner dataset {existing.get('name') or dataset_id}",
+        entity_type="owner_dataset",
+        entity_id=dataset_id,
+        details={
+            "records_deleted": deleted_records,
+            "business_affiliations_deleted": deleted_business_affiliations,
+        },
+    )
+    return {
+        "deleted": True,
+        "id": dataset_id,
+        "records_deleted": deleted_records,
+        "business_affiliations_deleted": deleted_business_affiliations,
+    }
+
+
+@api_router.get("/owner-data/records")
+async def list_owner_records(
+    dataset_id: Optional[str] = "",
+    q: Optional[str] = "",
+    name: Optional[str] = "",
+    phone: Optional[str] = "",
+    email: Optional[str] = "",
+    business: Optional[str] = "",
+    registration: Optional[str] = "",
+    address: Optional[str] = "",
+    city: Optional[str] = "",
+    state: Optional[str] = "",
+    zip: Optional[str] = "",
+    county: Optional[str] = "",
+    match: str = "all",
+    business_match: str = "all",
+    sort: str = "source",
+    page: int = 1,
+    per_page: int = 50,
+):
+    """Search imported owner records, with optional LeadHunter cross-matches."""
+    dataset_id = (dataset_id or "").strip()
+    match_mode = (match or "all").strip().lower()
+    business_match_mode = (business_match or "all").strip().lower()
+    sort_mode = (sort or "source").strip().lower()
+    if page < 1:
+        raise HTTPException(status_code=400, detail="page must be 1 or greater")
+    if per_page < 1 or per_page > 200:
+        raise HTTPException(status_code=400, detail="per_page must be between 1 and 200")
+    if match_mode not in ("all", "matched", "unmatched"):
+        raise HTTPException(
+            status_code=400, detail="match must be all, matched, or unmatched"
+        )
+    if business_match_mode not in _BUSINESS_MATCH_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "business_match must be all, matched, corroborated, unmatched, "
+                "or unchecked"
+            ),
+        )
+    if sort_mode not in ("source", "name", "city", "zip"):
+        raise HTTPException(
+            status_code=400, detail="sort must be source, name, city, or zip"
+        )
+    text_filters = {
+        "q": q or "",
+        "name": name or "",
+        "phone": phone or "",
+        "email": email or "",
+        "business": business or "",
+        "registration": registration or "",
+        "address": address or "",
+        "city": city or "",
+        "state": state or "",
+        "zip": zip or "",
+        "county": county or "",
+    }
+    for field_name, value in text_filters.items():
+        if len(str(value)) > 300:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{field_name} filter must be 300 characters or fewer",
+            )
+
+    dataset = None
+    if dataset_id:
+        datasets_collection = getattr(db, "owner_datasets", None)
+        if datasets_collection is not None:
+            dataset = await datasets_collection.find_one(
+                {"id": dataset_id}, {"_id": 0}
+            )
+        if not dataset:
+            raise HTTPException(status_code=404, detail="Dataset not found")
+
+    records_collection = getattr(db, "owner_records", None)
+    records = []
+    if records_collection is not None:
+        query = {"dataset_id": dataset_id} if dataset_id else {}
+        records = await records_collection.find(query, {"_id": 0}).to_list(None)
+
+    registry_state = await _read_business_registry_state()
+    registry_status = _business_registry_public_status(registry_state)
+    active_generation = registry_status["active_generation"]
+    business_by_record = {}
+    business_collection = getattr(db, "owner_business_affiliations", None)
+    if business_collection is not None:
+        business_query = {"dataset_id": dataset_id} if dataset_id else {}
+        business_docs = await business_collection.find(
+            business_query, {"_id": 0}
+        ).to_list(None)
+        for business_doc in business_docs or []:
+            record_id = business_doc.get("record_id")
+            if record_id:
+                business_by_record[record_id] = business_doc
+
+    leads_collection = getattr(db, "leads", None)
+    leads = []
+    if leads_collection is not None:
+        leads = await leads_collection.find(
+            {},
+            {
+                "_id": 0,
+                "id": 1,
+                "job_id": 1,
+                "name": 1,
+                "address": 1,
+                "phone": 1,
+                "email": 1,
+                "owner_name": 1,
+                "owner_email": 1,
+                "owner_phone": 1,
+                "owner_info": 1,
+            },
+        ).to_list(None)
+    jobs_collection = getattr(db, "scrape_jobs", None)
+    jobs = []
+    if jobs_collection is not None:
+        jobs = await jobs_collection.find(
+            {}, {"_id": 0, "id": 1, "category": 1, "location": 1}
+        ).to_list(None)
+    jobs_by_id = {job.get("id"): job for job in jobs if job.get("id")}
+    match_results = match_owner_records(records, leads, jobs_by_id)
+    matched_count = sum(
+        1 for entry in match_results.values() if entry.get("count")
+    )
+
+    filtered = filter_owner_records(
+        records,
+        q=text_filters["q"],
+        name=text_filters["name"],
+        phone=text_filters["phone"],
+        email=text_filters["email"],
+        business=text_filters["business"],
+        registration=text_filters["registration"],
+        address=text_filters["address"],
+        city=text_filters["city"],
+        state=text_filters["state"],
+        zip=text_filters["zip"],
+        county=text_filters["county"],
+        match=match_mode,
+        matches_by_id=match_results,
+    )
+    filtered = business_registry.filter_records_by_business_mode(
+        filtered, business_by_record, business_match_mode
+    )
+    filtered_matched = sum(
+        1
+        for record in filtered
+        if (match_results.get(record.get("id")) or {}).get("count")
+    )
+    filtered = sort_owner_records(filtered, sort_mode)
+    total = len(filtered)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    effective_page = min(page, total_pages)
+    start = (effective_page - 1) * per_page
+    page_records = filtered[start : start + per_page]
+
+    if dataset is not None:
+        fields = [
+            field
+            for field in (dataset.get("fields") or [])
+            if field in OWNER_FIELD_ORDER
+        ]
+    else:
+        fields = [
+            field
+            for field in OWNER_FIELD_ORDER
+            if any(record.get(field) for record in records)
+        ]
+    items = []
+    for record in page_records:
+        item = public_owner_record(record, fields)
+        match_entry = match_results.get(record.get("id")) or {
+            "count": 0,
+            "matches": [],
+        }
+        item["match_count"] = match_entry["count"]
+        item["matches"] = match_entry["matches"]
+        business_entry = business_by_record.get(record.get("id")) or {}
+        business_checked = bool(business_entry.get("checked"))
+        item["business_checked"] = business_checked
+        item["business_checked_at"] = str(
+            business_entry.get("checked_at") or ""
+        )
+        item["business_registry_generation"] = str(
+            business_entry.get("registry_generation") or ""
+        )
+        item["business_stale"] = bool(
+            business_checked
+            and active_generation
+            and business_entry.get("registry_generation") != active_generation
+        )
+        item["business_match_count"] = int(
+            business_entry.get("total") or 0
+        ) if business_checked else 0
+        item["business_corroborated_count"] = int(
+            business_entry.get("corroborated_count") or 0
+        ) if business_checked else 0
+        item["business_name_only_count"] = int(
+            business_entry.get("name_only_count") or 0
+        ) if business_checked else 0
+        item["business_matches_truncated"] = bool(
+            business_checked and business_entry.get("affiliations_truncated")
+        )
+        item["business_affiliations"] = (
+            list(business_entry.get("affiliations") or [])
+            if business_checked
+            else []
+        )
+        items.append(item)
+
+    summary = {
+        "records": len(records),
+        "matched": matched_count,
+        "unmatched": len(records) - matched_count,
+        "filtered": total,
+        "filtered_matched": filtered_matched,
+        "filtered_unmatched": total - filtered_matched,
+        "business_checked": 0,
+        "business_matched": 0,
+        "business_corroborated": 0,
+        "business_name_only": 0,
+        "business_unmatched": 0,
+        "business_unchecked": len(records),
+    }
+    summary.update(_business_summary(records, business_by_record))
+    return {
+        "items": items,
+        "total": total,
+        "page": effective_page,
+        "per_page": per_page,
+        "total_pages": total_pages,
+        "dataset": _owner_dataset_payload(dataset) if dataset is not None else None,
+        "summary": summary,
+        "business_registry": registry_status,
+    }
+
+
+@api_router.post("/owner-data/business-lookup")
+async def lookup_owner_businesses(body: OwnerBusinessLookupRequest):
+    """Check an imported owner dataset against the active L&I index."""
+    dataset_id = (body.dataset_id or "").strip()
+    if not dataset_id:
+        raise HTTPException(status_code=400, detail="dataset_id is required")
+    datasets_collection = getattr(db, "owner_datasets", None)
+    dataset = None
+    if datasets_collection is not None:
+        dataset = await datasets_collection.find_one(
+            {"id": dataset_id}, {"_id": 0, "id": 1}
+        )
+    if not dataset:
+        raise HTTPException(status_code=404, detail="Dataset not found")
+    state = await _read_business_registry_state()
+    availability_error = _business_registry_availability_error(state)
+    if availability_error:
+        raise HTTPException(status_code=409, detail=availability_error)
+    registry_status = _business_registry_public_status(state)
+    generation = registry_status["active_generation"]
+    affiliations_collection = getattr(
+        db, "owner_business_affiliations", None
+    )
+    if affiliations_collection is None:
+        raise HTTPException(
+            status_code=500, detail="Owner business lookup storage is unavailable"
+        )
+    records_collection = getattr(db, "owner_records", None)
+    records = []
+    if records_collection is not None:
+        records = await records_collection.find(
+            {"dataset_id": dataset_id}, {"_id": 0}
+        ).to_list(None)
+    if len(records) > MAX_IMPORT_ROWS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"At most {MAX_IMPORT_ROWS:,} owner records can be checked at a time",
+        )
+    named_records = [
+        record for record in records if owner_name_keys(record.get("name"))
+    ]
+    skipped_no_name = len(records) - len(named_records)
+    people = [_person_from_registry_record(record) for record in named_records]
+    matches = await _match_people_against_registry(people, generation)
+    checked_at = _now_iso()
+    documents = []
+    matches_by_record = {}
+    for record, match in zip(named_records, matches):
+        document = {
+            "record_id": record.get("id"),
+            "dataset_id": dataset_id,
+            "registry_generation": generation,
+            "checked_at": checked_at,
+        }
+        document.update(match)
+        document["checked"] = True
+        documents.append(document)
+        matches_by_record[record.get("id")] = document
+    await _upsert_owner_business_affiliations(documents)
+    if skipped_no_name:
+        await affiliations_collection.delete_many(
+            {
+                "dataset_id": dataset_id,
+                "record_id": {
+                    "$nin": [record.get("id") for record in named_records]
+                },
+            }
+        )
+    summary = _business_summary(records, matches_by_record)
+    await record_audit_event(
+        "owner_data.business_lookup",
+        (
+            f"Checked {len(named_records)} owner records for Washington "
+            f"contractor affiliations ({summary['business_matched']} with matches)"
+        ),
+        entity_type="owner_dataset",
+        entity_id=dataset_id,
+        details={
+            "registry_generation": generation,
+            "summary": summary,
+        },
+    )
+    return {
+        "dataset_id": dataset_id,
+        "registry_generation": generation,
+        "checked_at": checked_at,
+        "summary": summary,
+    }
+
+
+def _validate_business_lookup_people(people):
+    people = list(people or [])
+    if not people:
+        raise HTTPException(
+            status_code=400, detail="At least one person is required"
+        )
+    if len(people) > business_registry.MAX_LOOKUP_PEOPLE:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"At most {business_registry.MAX_LOOKUP_PEOPLE} people can be "
+                "looked up at a time"
+            ),
+        )
+    cleaned_people = []
+    for position, model in enumerate(people):
+        data = model.model_dump() if hasattr(model, "model_dump") else dict(model)
+        index = data.get("index")
+        index = position if index is None else index
+        if not isinstance(index, int) or index < 0 or index >= business_registry.MAX_LOOKUP_PEOPLE:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Each person index must be between 0 and "
+                    f"{business_registry.MAX_LOOKUP_PEOPLE - 1}"
+                ),
+            )
+        cleaned = {"index": index}
+        for field_name in (
+            "name",
+            "business_name",
+            "phone",
+            "email",
+            "address",
+            "city",
+            "state",
+            "zip",
+        ):
+            value = data.get(field_name) or ""
+            if not isinstance(value, str):
+                value = str(value)
+            value = value.strip()
+            limit = OWNER_FIELD_LIMITS[field_name]
+            if len(value) > limit:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{field_name} must be {limit} characters or fewer",
+                )
+            cleaned[field_name] = value
+        cleaned_people.append(cleaned)
+    return cleaned_people
+
+
+@api_router.post("/business-registry/lookup")
+async def lookup_business_affiliations(body: BusinessRegistryLookupRequest):
+    """Look up registered contractor affiliations for up to 500 people."""
+    people = _validate_business_lookup_people(body.people)
+    state = await _read_business_registry_state()
+    availability_error = _business_registry_availability_error(state)
+    if availability_error:
+        raise HTTPException(status_code=409, detail=availability_error)
+    registry_status = _business_registry_public_status(state)
+    generation = registry_status["active_generation"]
+    matches = await _match_people_against_registry(people, generation)
+    generated_at = _now_iso()
+    results = []
+    for person, match in zip(people, matches):
+        result = {
+            "index": person["index"],
+            "name": person["name"],
+        }
+        result.update(match)
+        if not result.get("checked"):
+            result["reason"] = (
+                "missing_name" if not person["name"] else "name_not_matchable"
+            )
+        results.append(result)
+    checked = sum(1 for result in results if result["checked"])
+    matched = sum(
+        1 for result in results if result["checked"] and result["matched"]
+    )
+    corroborated = sum(
+        1 for result in results if result["checked"] and result["corroborated"]
+    )
+    name_only = sum(
+        1
+        for result in results
+        if result["checked"]
+        and result["matched"]
+        and not result["corroborated"]
+    )
+    summary = {
+        "people": len(results),
+        "checked": checked,
+        "matched": matched,
+        "corroborated": corroborated,
+        "name_only": name_only,
+        "unmatched": checked - matched,
+        "skipped_no_name": len(results) - checked,
+        "affiliations": sum(int(result["total"]) for result in results),
+    }
+    await record_audit_event(
+        "lookup.business_affiliations",
+        (
+            f"Checked {len(results)} people for Washington contractor "
+            f"affiliations ({matched} with matches)"
+        ),
+        entity_type="lookup",
+        details={
+            "registry_generation": generation,
+            "summary": summary,
+        },
+    )
+    return {
+        "generated_at": generated_at,
+        "registry_generation": generation,
+        "last_synced_at": registry_status["last_synced_at"],
+        "source": registry_status["source"],
+        "results": results,
+        "summary": summary,
+    }
+
+
 app.include_router(api_router)
 
 CORS_ORIGINS = [
@@ -9559,6 +10964,15 @@ async def start_scheduler():
     except Exception as e:
         logger.warning(f"Could not backfill lead identity fields: {e}")
     try:
+        recovered_registry = await _recover_interrupted_business_registry_sync()
+        if recovered_registry:
+            logger.warning(
+                "Marked %d interrupted business registry sync(s) as failed on startup",
+                recovered_registry,
+            )
+    except Exception as e:
+        logger.warning(f"Could not recover interrupted business registry sync: {e}")
+    try:
         await db.leads.create_index("phone_normalized")
         await db.leads.create_index("name_normalized")
         await db.leads.create_index("job_id")
@@ -9568,6 +10982,11 @@ async def start_scheduler():
         ("audit_events", (("job_id", False), ("lead_id", False), ("created_at", False))),
         ("email_suppressions", (("email_lower", True),)),
         ("unsubscribe_tokens", (("token", True), ("lead_id", False))),
+        ("owner_records", (("dataset_id", False), ("id", True))),
+        ("owner_datasets", (("id", True),)),
+        ("owner_business_affiliations", (("record_id", True), ("dataset_id", False))),
+        ("business_registry_state", (("id", True),)),
+        ("business_registry_affiliations", (("generation", False),)),
     ):
         collection = getattr(db, collection_name, None)
         if collection is None:
@@ -9578,6 +10997,20 @@ async def start_scheduler():
             except Exception as e:
                 logger.warning(
                     "Could not create index %s.%s: %s", collection_name, field, e
+                )
+    business_affiliations = getattr(db, "business_registry_affiliations", None)
+    if business_affiliations is not None:
+        for fields in (
+            [("generation", 1), ("name_keys", 1)],
+            [("generation", 1), ("ubi", 1)],
+        ):
+            try:
+                await business_affiliations.create_index(fields)
+            except Exception as e:
+                logger.warning(
+                    "Could not create compound business registry index %s: %s",
+                    fields,
+                    e,
                 )
     asyncio.create_task(scheduler_loop())
     logger.info("Scheduler started")
