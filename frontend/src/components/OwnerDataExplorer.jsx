@@ -25,14 +25,23 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import OwnerDataImportDialog from "@/components/OwnerDataImportDialog";
+import BusinessAffiliationList, {
+  AFFILIATION_SCOPE_NOTE,
+  MANUAL_BUSINESS_LOOKUP_LINKS,
+} from "@/components/BusinessAffiliationList";
 import {
   deleteOwnerDataset,
   errorDetail,
+  formatDateTime,
+  getBusinessRegistryStatus,
   listOwnerDatasets,
+  lookupOwnerBusinesses,
   searchOwnerRecords,
+  syncBusinessRegistry,
 } from "@/lib/api";
 
-const WA_SOS_URL = "https://ccfs.sos.wa.gov/#/BusinessSearch";
+const WA_SOS_URL = "https://ccfs.sos.wa.gov/#/AdvancedSearch";
+const WA_DOR_URL = "https://secure.dor.wa.gov/gteunauth/?Link=Lookup";
 
 const FIELD_LABELS = {
   name: "Owner name",
@@ -61,6 +70,7 @@ const EMPTY_FILTERS = {
   zip: "",
   county: "",
   match: "all",
+  business_match: "all",
 };
 
 const FILTER_DEFS = [
@@ -130,7 +140,9 @@ const isFilterEnabled = (def, datasetFields) =>
 
 const hasDraftFilters = (filters) =>
   Object.entries(filters).some(([key, value]) =>
-    key === "match" ? value !== "all" : Boolean(String(value || "").trim())
+    key === "match" || key === "business_match"
+      ? value !== "all"
+      : Boolean(String(value || "").trim())
   );
 
 const DetailValue = ({ label, value, missing = false }) => (
@@ -166,6 +178,11 @@ export default function OwnerDataExplorer({ onOpenLead }) {
   const [importOpen, setImportOpen] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState("");
   const [deletingId, setDeletingId] = useState("");
+  const [registryStatus, setRegistryStatus] = useState(null);
+  const [registryLoading, setRegistryLoading] = useState(true);
+  const [registryError, setRegistryError] = useState("");
+  const [registrySyncing, setRegistrySyncing] = useState(false);
+  const [businessRunning, setBusinessRunning] = useState(false);
   const requestIdRef = useRef(0);
 
   const loadDatasets = useCallback(async (preferredId = "") => {
@@ -190,6 +207,65 @@ export default function OwnerDataExplorer({ onOpenLead }) {
   useEffect(() => {
     loadDatasets();
   }, [loadDatasets]);
+
+  const loadRegistryStatus = useCallback(async (silent = false) => {
+    if (!silent) {
+      setRegistryLoading(true);
+      setRegistryError("");
+    }
+    try {
+      const res = await getBusinessRegistryStatus();
+      setRegistryStatus(res);
+      return res;
+    } catch (err) {
+      if (!silent) {
+        setRegistryError(errorDetail(err, "Could not load the L&I registry status"));
+      }
+      return null;
+    } finally {
+      if (!silent) setRegistryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadRegistryStatus();
+  }, [loadRegistryStatus]);
+
+  const registrySyncState = registryStatus?.sync?.status || "not_synced";
+  const registryReady = Boolean(registryStatus?.ready);
+  const registryBusy = registrySyncing || registrySyncState === "running";
+
+  // Poll while the server rebuilds the index. The interval is recursive so a
+  // slow status request never stacks another one behind it.
+  useEffect(() => {
+    if (registrySyncState !== "running") return undefined;
+    let cancelled = false;
+    let timer = null;
+    const check = async () => {
+      const next = await loadRegistryStatus(true);
+      if (cancelled) return;
+      if (next && next.sync?.status !== "running") {
+        setRegistrySyncing(false);
+        if (next.sync?.status === "synced") {
+          toast.success("L&I business registry index is ready");
+        } else if (next.sync?.status === "error") {
+          toast.error(
+            next.ready
+              ? "L&I index refresh failed. The previous index is still available."
+              : "L&I index sync failed. Check the error and try again."
+          );
+        }
+        setReloadTick((tick) => tick + 1);
+        return;
+      }
+      timer = setTimeout(check, 2000);
+    };
+    timer = setTimeout(check, 1500);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [registrySyncState, loadRegistryStatus]);
 
   const selectedDataset = datasets.find((item) => item.id === datasetId) || null;
   const datasetFields = new Set(selectedDataset?.fields || []);
@@ -227,9 +303,14 @@ export default function OwnerDataExplorer({ onOpenLead }) {
       per_page: perPage,
       sort,
       match: appliedFilters.match,
+      business_match: appliedFilters.business_match,
     };
     Object.entries(appliedFilters).forEach(([key, value]) => {
-      if (key !== "match" && String(value || "").trim()) {
+      if (
+        key !== "match" &&
+        key !== "business_match" &&
+        String(value || "").trim()
+      ) {
         params[key] = String(value).trim();
       }
     });
@@ -281,6 +362,49 @@ export default function OwnerDataExplorer({ onOpenLead }) {
     setExpandedId("");
   };
 
+  const startRegistrySync = async () => {
+    if (registryBusy) return;
+    setRegistrySyncing(true);
+    setRegistryError("");
+    try {
+      const res = await syncBusinessRegistry();
+      if (res?.status) setRegistryStatus(res.status);
+      toast.info("Syncing Washington L&I contractor data in the background...");
+    } catch (err) {
+      setRegistrySyncing(false);
+      toast.error(errorDetail(err, "Could not start the L&I registry sync"));
+      // A 409 can mean another tab already started a sync; load that state so
+      // this page resumes polling and shows its progress.
+      await loadRegistryStatus(true);
+    }
+  };
+
+  const runBusinessLookup = async () => {
+    if (!selectedDataset || businessRunning) return;
+    if (!registryReady || registryBusy) {
+      toast.info("Sync the Washington L&I contractor index first.");
+      return;
+    }
+    setBusinessRunning(true);
+    try {
+      const res = await lookupOwnerBusinesses(selectedDataset.id);
+      const result = res?.summary || {};
+      toast.success(
+        `Checked ${formatCount(result.business_checked || 0)} records: ${formatCount(
+          result.business_matched || 0
+        )} with registered affiliations, ${formatCount(
+          result.business_unmatched || 0
+        )} with no L&I index match`
+      );
+      setReloadTick((tick) => tick + 1);
+    } catch (err) {
+      toast.error(errorDetail(err, "Could not check owners against the L&I index"));
+      await loadRegistryStatus(true);
+    } finally {
+      setBusinessRunning(false);
+    }
+  };
+
   const removeDataset = async () => {
     if (!selectedDataset || deletingId) return;
     setDeletingId(selectedDataset.id);
@@ -305,6 +429,9 @@ export default function OwnerDataExplorer({ onOpenLead }) {
   const summary = data?.summary || {};
   const total = data?.total || 0;
   const itemCount = data?.items?.length || 0;
+  const staleBusinessCount = (data?.items || []).filter(
+    (item) => item.business_stale
+  ).length;
   const firstItem = itemCount ? (data.page - 1) * data.per_page + 1 : 0;
   const lastItem = itemCount ? firstItem + itemCount - 1 : 0;
   const missingRequested = [];
@@ -322,7 +449,14 @@ export default function OwnerDataExplorer({ onOpenLead }) {
   const tableColumns = ["owner", "phone"];
   if (showEmailColumn) tableColumns.push("email");
   if (showBusinessColumn) tableColumns.push("business");
-  tableColumns.push("address", "county", "matches", "registry", "details");
+  tableColumns.push(
+    "address",
+    "county",
+    "matches",
+    "businesses",
+    "registry",
+    "details"
+  );
   const columnLabels = {
     owner: "Owner",
     phone: "Phone",
@@ -331,7 +465,8 @@ export default function OwnerDataExplorer({ onOpenLead }) {
     address: "Address",
     county: "County",
     matches: "LeadHunter matches",
-    registry: "Registry",
+    businesses: "Registered businesses",
+    registry: "Manual lookup",
     details: "Details",
   };
 
@@ -422,6 +557,275 @@ export default function OwnerDataExplorer({ onOpenLead }) {
     </div>
   );
 
+  const renderRegistryPanel = () => {
+    const sync = registryStatus?.sync || {};
+    const source = registryStatus?.source || {};
+    const counts = registryStatus?.counts || {};
+    const status = registryStatus ? sync.status || "not_synced" : "loading";
+    let statusLabel = "Not synced";
+    let statusClass =
+      "border-slate-500/40 bg-slate-500/10 text-slate-700 dark:text-slate-300";
+    if (status === "loading") {
+      statusLabel = "Checking status";
+    } else if (sync.status === "running") {
+      statusLabel = "Syncing";
+      statusClass =
+        "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-400";
+    } else if (registryReady && sync.status === "error") {
+      statusLabel = "Ready · refresh failed";
+      statusClass =
+        "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-400";
+    } else if (registryReady) {
+      statusLabel = "Ready";
+      statusClass =
+        "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400";
+    } else if (sync.status === "error") {
+      statusLabel = "Sync failed";
+      statusClass =
+        "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-400";
+    }
+    const fetched = Number(sync.rows_fetched || 0);
+    const rowsTotal = Number(sync.rows_total || 0);
+    const percent =
+      rowsTotal > 0 ? Math.max(0, Math.min(100, Math.round((fetched / rowsTotal) * 100))) : 0;
+    const errorText = registryError || sync.error;
+    const sourceUpdated = formatDateTime(registryStatus?.source_updated_at);
+    const lastSynced = formatDateTime(registryStatus?.last_synced_at);
+    return (
+      <section
+        data-testid="business-registry-panel"
+        className="rounded-sm border bg-card p-3 space-y-2.5"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="flex items-center gap-1.5 font-heading text-xs font-semibold">
+                <Building2 size={14} aria-hidden="true" />
+                WA L&amp;I contractor affiliations
+              </h2>
+              <Badge
+                variant="outline"
+                data-testid="business-registry-status"
+                data-status={status}
+                className={`text-[10px] font-mono ${statusClass}`}
+              >
+                {statusLabel}
+              </Badge>
+            </div>
+            <p className="text-[11px] text-muted-foreground font-body leading-relaxed max-w-3xl">
+              Locally synced index of Washington licensed-contractor registrations.
+              Matching runs on this server; no DOR or SOS lookup is automated.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => loadRegistryStatus()}
+              disabled={registryLoading}
+              data-testid="business-registry-refresh-status-btn"
+              className="h-7 text-[11px]"
+            >
+              <RefreshCw
+                size={11}
+                className={`mr-1 ${registryLoading ? "animate-spin" : ""}`}
+              />
+              Refresh status
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={startRegistrySync}
+              disabled={registryBusy || registryLoading}
+              data-testid="business-registry-sync-btn"
+              className="h-7 text-[11px]"
+            >
+              {registryBusy || registrySyncing ? (
+                <Loader2 size={11} className="mr-1 animate-spin" />
+              ) : (
+                <RefreshCw size={11} className="mr-1" />
+              )}
+              {registryBusy
+                ? "Syncing..."
+                : registryReady
+                  ? "Refresh L&I index"
+                  : "Sync L&I index"}
+            </Button>
+          </div>
+        </div>
+
+        {sync.status === "running" && (
+          <div
+            data-testid="business-registry-progress"
+            role="status"
+            aria-live="polite"
+            className="rounded-sm border border-sky-200 bg-sky-50 px-2.5 py-2 space-y-1.5 text-sky-900"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] font-body">
+              <span>{sync.message || "Syncing the Washington L&I index..."}</span>
+              <span className="font-mono">
+                {formatCount(fetched)} / {formatCount(rowsTotal)} rows · {percent}%
+              </span>
+            </div>
+            <div
+              className="h-1.5 overflow-hidden rounded-full bg-sky-200"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percent}
+              aria-label="L&I index sync progress"
+            >
+              <div
+                className="h-full rounded-full bg-sky-600 transition-[width] duration-500"
+                style={{ width: `${percent}%` }}
+              />
+            </div>
+            <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[10px] font-mono">
+              <span>
+                General licenses: {formatCount(sync.datasets?.general?.rows_fetched || 0)}
+                {sync.datasets?.general?.rows_total
+                  ? ` / ${formatCount(sync.datasets.general.rows_total)}`
+                  : ""}
+              </span>
+              <span>
+                Principals: {formatCount(sync.datasets?.principals?.rows_fetched || 0)}
+                {sync.datasets?.principals?.rows_total
+                  ? ` / ${formatCount(sync.datasets.principals.rows_total)}`
+                  : ""}
+              </span>
+            </div>
+            {registryReady && (
+              <p className="text-[10px] font-body text-sky-800">
+                The previously synced index stays stored while this refresh runs, but
+                matching is paused until it finishes.
+              </p>
+            )}
+          </div>
+        )}
+
+        {errorText && (
+          <div
+            role="alert"
+            data-testid="business-registry-error"
+            className="flex items-start gap-1.5 rounded-sm border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 font-body"
+          >
+            <AlertCircle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <div className="min-w-0 space-y-0.5">
+              <div className="break-words">{errorText}</div>
+              {registryReady && (
+                <div className="text-amber-800">
+                  The previously completed index is still active and can be used for
+                  lookups. Sync again to refresh it.
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {registryReady && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-body">
+            <Badge variant="secondary" className="text-[10px] font-mono">
+              {formatCount(counts.affiliations || 0)} affiliations
+            </Badge>
+            <span className="text-muted-foreground">
+              {formatCount(counts.active_affiliations || 0)} active licenses
+            </span>
+            <span className="text-muted-foreground/60">·</span>
+            <span className="text-muted-foreground">
+              {formatCount(counts.source_rows || 0)} L&amp;I source rows
+            </span>
+            {lastSynced && (
+              <>
+                <span className="text-muted-foreground/60">·</span>
+                <span className="text-muted-foreground">Last synced {lastSynced}</span>
+              </>
+            )}
+            {sourceUpdated && (
+              <>
+                <span className="text-muted-foreground/60">·</span>
+                <span className="text-muted-foreground">Source updated {sourceUpdated}</span>
+              </>
+            )}
+          </div>
+        )}
+
+        <div className="space-y-1 text-[11px] font-body text-muted-foreground leading-relaxed">
+          <p>
+            Source:{" "}
+            <span className="text-foreground">
+              {source.attribution || "Washington State Department of Labor & Industries"}
+            </span>
+            {source.license && (
+              <>
+                {" "}
+                ·{" "}
+                <a
+                  href={source.license_url || "https://opendatacommons.org/licenses/pddl/1-0/"}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-primary hover:underline"
+                >
+                  {source.license}
+                </a>
+              </>
+            )}
+            {(source.datasets || []).length > 0 && (
+              <>
+                {" "}
+                ·{" "}
+                {source.datasets.map((dataset, index) => (
+                  <Fragment key={dataset.id}>
+                    {index > 0 ? " · " : ""}
+                    <a
+                      href={dataset.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-primary hover:underline"
+                    >
+                      {dataset.name} ({dataset.id})
+                    </a>
+                  </Fragment>
+                ))}
+              </>
+            )}
+          </p>
+          <p>
+            {source.coverage_note ||
+              "Automatic coverage is limited to Washington licensed contractors."}{" "}
+            {AFFILIATION_SCOPE_NOTE}
+          </p>
+          <p className="text-[10px] text-muted-foreground">
+            Registered affiliations are not proof of ownership. A missing match means
+            no match in the L&amp;I contractor index, not that the person owns no
+            business.
+          </p>
+        </div>
+
+        <div
+          data-testid="business-registry-manual-links"
+          className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t pt-2 text-[10px] font-body"
+        >
+          <span className="text-muted-foreground">Manual links only (never automated):</span>
+          {MANUAL_BUSINESS_LOOKUP_LINKS.map((link) => (
+            <a
+              key={link.url}
+              href={link.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={link.name}
+              className="inline-flex items-center gap-1 text-primary hover:underline"
+            >
+              {link.shortLabel}
+              <ExternalLink size={10} aria-hidden="true" />
+            </a>
+          ))}
+        </div>
+      </section>
+    );
+  };
+
   const renderRowDetail = (record) => {
     const missing = (field) => !hasField(field);
     const fullAddress = [
@@ -487,13 +891,23 @@ export default function OwnerDataExplorer({ onOpenLead }) {
                 Manual public-records lookup
               </span>
               <a
+                href={WA_DOR_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid={`owner-dor-detail-link-${record.id}`}
+                className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline font-body"
+              >
+                WA DOR business lookup
+                <ExternalLink size={11} aria-hidden="true" />
+              </a>
+              <a
                 href={WA_SOS_URL}
                 target="_blank"
                 rel="noopener noreferrer"
                 data-testid={`owner-registry-detail-link-${record.id}`}
                 className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline font-body"
               >
-                WA Secretary of State business search
+                WA SOS advanced business search
                 <ExternalLink size={11} aria-hidden="true" />
               </a>
               <a
@@ -509,6 +923,89 @@ export default function OwnerDataExplorer({ onOpenLead }) {
               <span className="text-[11px] text-muted-foreground font-body">
                 Opens externally — no lookup runs automatically.
               </span>
+            </div>
+
+            <div
+              data-testid={`owner-business-detail-${record.id}`}
+              className="space-y-2 border-t pt-3"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold">
+                  <Building2 size={14} aria-hidden="true" />
+                  Registered businesses (WA L&amp;I)
+                </div>
+                {record.business_checked && (
+                  <Badge variant="outline" className="text-[10px] font-mono">
+                    {record.business_match_count || 0} affiliation
+                    {(record.business_match_count || 0) === 1 ? "" : "s"}
+                  </Badge>
+                )}
+                {record.business_stale && (
+                  <Badge
+                    variant="outline"
+                    className="border-amber-500/40 bg-amber-500/10 text-[10px] font-body text-amber-800 dark:text-amber-400"
+                  >
+                    Checked against an older index
+                  </Badge>
+                )}
+              </div>
+              {!record.business_checked ? (
+                <p
+                  data-testid={`owner-business-detail-unchecked-${record.id}`}
+                  className="text-[11px] text-muted-foreground font-body"
+                >
+                  Not checked against the local L&amp;I contractor index. Use “Find
+                  businesses for owners” after the index is ready.
+                </p>
+              ) : record.business_match_count > 0 ? (
+                <>
+                  <p className="text-[11px] text-muted-foreground font-body leading-relaxed">
+                    {AFFILIATION_SCOPE_NOTE}
+                  </p>
+                  {record.business_stale && (
+                    <p
+                      data-testid={`owner-business-stale-detail-${record.id}`}
+                      className="rounded-sm border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900 font-body"
+                    >
+                      These results were checked against an older L&amp;I index. Run
+                      “Find businesses for owners” again to refresh them.
+                    </p>
+                  )}
+                  <BusinessAffiliationList
+                    affiliations={record.business_affiliations}
+                    testIdPrefix={`owner-business-affiliation-${record.id}`}
+                  />
+                  {(record.business_name_only_count || 0) > 0 && (
+                    <p className="text-[11px] text-amber-800 dark:text-amber-400 font-body">
+                      {record.business_name_only_count} name-only candidate
+                      {record.business_name_only_count === 1 ? "" : "s"} matched only by
+                      name. Confirm identity and ownership before relying on them.
+                    </p>
+                  )}
+                  {record.business_matches_truncated && (
+                    <p className="text-[11px] text-muted-foreground font-body">
+                      Showing the first {record.business_affiliations?.length || 0} of{" "}
+                      {record.business_match_count} registered affiliations for this
+                      person.
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p
+                  data-testid={`owner-business-detail-none-${record.id}`}
+                  className="text-[11px] text-muted-foreground font-body leading-relaxed"
+                >
+                  No L&amp;I contractor index match for this owner name. This is not
+                  proof that the person owns no business: the automatic index covers
+                  registered WA contractor licenses only, and matching requires a
+                  usable name. Use the manual DOR and SOS links for broader coverage.
+                </p>
+              )}
+              {record.business_checked && record.business_checked_at && (
+                <p className="text-[10px] font-mono text-muted-foreground">
+                  Checked {formatDateTime(record.business_checked_at)}
+                </p>
+              )}
             </div>
 
             <div className="space-y-2 border-t pt-3">
@@ -605,19 +1102,85 @@ export default function OwnerDataExplorer({ onOpenLead }) {
         ) : (
           <span className="text-[11px] text-muted-foreground">No match</span>
         );
+      case "businesses":
+        if (!record.business_checked) {
+          return (
+            <span
+              data-testid={`owner-business-unchecked-${record.id}`}
+              className="text-[11px] text-muted-foreground whitespace-nowrap"
+            >
+              Not checked
+            </span>
+          );
+        }
+        if (!(record.business_match_count > 0)) {
+          return (
+            <span
+              data-testid={`owner-business-none-${record.id}`}
+              title="No match in the Washington L&I contractor index. This is not proof that the person owns no business."
+              className="text-[11px] text-muted-foreground whitespace-nowrap"
+            >
+              No L&amp;I match
+            </span>
+          );
+        }
+        return (
+          <div className="space-y-0.5" data-testid={`owner-business-${record.id}`}>
+            <Badge
+              variant="secondary"
+              data-testid={`owner-business-badge-${record.id}`}
+              title="Registered L&I affiliations; not proof of ownership"
+              className="text-[10px] font-mono whitespace-nowrap"
+            >
+              {record.business_match_count} affiliation
+              {record.business_match_count === 1 ? "" : "s"}
+            </Badge>
+            {(record.business_corroborated_count || 0) > 0 && (
+              <div className="text-[10px] text-emerald-700 dark:text-emerald-400">
+                {record.business_corroborated_count} corroborated
+              </div>
+            )}
+            {(record.business_name_only_count || 0) > 0 && (
+              <div className="text-[10px] text-amber-800 dark:text-amber-400">
+                {record.business_name_only_count} name-only
+              </div>
+            )}
+            {record.business_stale && (
+              <div
+                data-testid={`owner-business-stale-${record.id}`}
+                className="text-[10px] text-amber-800 dark:text-amber-400"
+              >
+                Older index
+              </div>
+            )}
+          </div>
+        );
       case "registry":
         return (
-          <a
-            href={WA_SOS_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            data-testid={`owner-registry-link-${record.id}`}
-            title="Open the WA Secretary of State business registry; search the owner or business name manually"
-            className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline font-body whitespace-nowrap"
-          >
-            WA SOS
-            <ExternalLink size={11} aria-hidden="true" />
-          </a>
+          <div className="flex flex-col items-start gap-1">
+            <a
+              href={WA_DOR_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid={`owner-dor-link-${record.id}`}
+              title="Open the WA Department of Revenue business lookup; search the owner or business name manually"
+              className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline font-body whitespace-nowrap"
+            >
+              WA DOR
+              <ExternalLink size={11} aria-hidden="true" />
+            </a>
+            <a
+              href={WA_SOS_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid={`owner-registry-link-${record.id}`}
+              title="Open the WA Secretary of State advanced business search; search the owner or business name manually"
+              className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline font-body whitespace-nowrap"
+            >
+              WA SOS
+              <ExternalLink size={11} aria-hidden="true" />
+            </a>
+          </div>
         );
       case "details":
         return (
@@ -652,7 +1215,8 @@ export default function OwnerDataExplorer({ onOpenLead }) {
             <p className="text-xs text-muted-foreground font-body mt-1 max-w-2xl leading-relaxed">
               Search imported owners, contacts, and business registrations. Optionally
               cross-reference records with your stored LeadHunter leads by phone, email,
-              owner name, or business/LLC name.
+              owner name, or business/LLC name, and check registered Washington L&amp;I
+              contractor affiliations. DOR and SOS searches stay manual links.
             </p>
           </div>
           <Button
@@ -699,10 +1263,11 @@ export default function OwnerDataExplorer({ onOpenLead }) {
               Loading owner datasets...
             </div>
           ) : datasets.length === 0 && !datasetsError ? (
-            <div
-              className="rounded-sm border border-dashed bg-card px-4 py-10 text-center space-y-3"
-              data-testid="owner-data-empty"
-            >
+            <>
+              <div
+                className="rounded-sm border border-dashed bg-card px-4 py-10 text-center space-y-3"
+                data-testid="owner-data-empty"
+              >
               <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-dashed">
                 <FileSpreadsheet size={20} className="text-muted-foreground" aria-hidden="true" />
               </div>
@@ -729,7 +1294,9 @@ export default function OwnerDataExplorer({ onOpenLead }) {
                 Consumer-finance and demographic columns (income, credit band, home value,
                 age, gender, marital status) are ignored at import and never stored or searched.
               </p>
-            </div>
+              </div>
+              {renderRegistryPanel()}
+            </>
           ) : (
             <>
               {selectedDataset && (
@@ -779,6 +1346,32 @@ export default function OwnerDataExplorer({ onOpenLead }) {
                       />
                       Refresh
                     </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={runBusinessLookup}
+                      disabled={
+                        !registryReady ||
+                        registryBusy ||
+                        businessRunning ||
+                        deletingId === selectedDataset.id
+                      }
+                      title={
+                        registryReady
+                          ? "Match owner names in this dataset against the local L&I contractor index"
+                          : "Sync the L&I index before checking businesses"
+                      }
+                      data-testid="owner-business-lookup-btn"
+                      className="h-8 text-xs"
+                    >
+                      {businessRunning ? (
+                        <Loader2 size={12} className="mr-1.5 animate-spin" />
+                      ) : (
+                        <Building2 size={12} className="mr-1.5" />
+                      )}
+                      {businessRunning ? "Checking owners..." : "Find businesses for owners"}
+                    </Button>
                     {confirmDeleteId === selectedDataset.id ? (
                       <div className="flex items-center gap-1.5">
                         <span className="text-[11px] text-destructive font-body">
@@ -827,6 +1420,22 @@ export default function OwnerDataExplorer({ onOpenLead }) {
                     )}
                   </div>
 
+                  {registryStatus && !registryReady && !registryBusy && (
+                    <p
+                      data-testid="owner-business-sync-hint"
+                      className="text-[11px] text-muted-foreground font-body"
+                    >
+                      Sync the WA L&amp;I contractor index in the panel below to check this
+                      dataset for registered business affiliations.
+                    </p>
+                  )}
+                  {registryBusy && (
+                    <p className="text-[11px] text-muted-foreground font-body">
+                      The L&amp;I index is being refreshed. Owner business lookup is
+                      available when the sync finishes.
+                    </p>
+                  )}
+
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground font-body">
                     <Badge variant="secondary" className="text-[10px] font-mono">
                       {formatCount(selectedDataset.record_count)} records
@@ -867,6 +1476,8 @@ export default function OwnerDataExplorer({ onOpenLead }) {
                   )}
                 </section>
               )}
+
+              {selectedDataset && renderRegistryPanel()}
 
               {selectedDataset && (
                 <form
@@ -964,6 +1575,38 @@ export default function OwnerDataExplorer({ onOpenLead }) {
                         </SelectContent>
                       </Select>
                     </div>
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="owner-filter-business-match"
+                        className="text-[10px] font-mono uppercase tracking-wide text-muted-foreground block"
+                      >
+                        Registered businesses (L&amp;I)
+                      </label>
+                      <Select
+                        value={filters.business_match}
+                        onValueChange={(value) =>
+                          setFilters((current) => ({ ...current, business_match: value }))
+                        }
+                      >
+                        <SelectTrigger
+                          id="owner-filter-business-match"
+                          data-testid="owner-filter-business-match"
+                          className="h-8 text-xs"
+                          aria-label="Filter by L&I registered business affiliation"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="all">Any business check status</SelectItem>
+                          <SelectItem value="matched">Has L&amp;I affiliation match</SelectItem>
+                          <SelectItem value="corroborated">
+                            Corroborated affiliation (medium/high)
+                          </SelectItem>
+                          <SelectItem value="unmatched">Checked, no index match</SelectItem>
+                          <SelectItem value="unchecked">Not checked / unusable name</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -1033,6 +1676,34 @@ export default function OwnerDataExplorer({ onOpenLead }) {
                         "Loading owner records..."
                       ) : (
                         "Owner records"
+                      )}
+                      {data && (
+                        <div
+                          data-testid="owner-business-summary"
+                          className="mt-1 text-[11px] font-body text-muted-foreground leading-snug"
+                        >
+                          L&amp;I index:{" "}
+                          <span className="text-foreground">
+                            {formatCount(summary.business_checked || 0)} checked
+                          </span>{" "}
+                          · {formatCount(summary.business_matched || 0)} with registered
+                          affiliations ({formatCount(summary.business_corroborated || 0)}{" "}
+                          corroborated, {formatCount(summary.business_name_only || 0)}{" "}
+                          name-only) · {formatCount(summary.business_unmatched || 0)} no
+                          index match · {formatCount(summary.business_unchecked || 0)} not
+                          checked
+                        </div>
+                      )}
+                      {staleBusinessCount > 0 && (
+                        <div
+                          data-testid="owner-business-stale-notice"
+                          className="mt-1 text-[11px] font-body text-amber-800 dark:text-amber-400"
+                        >
+                          {staleBusinessCount} record{staleBusinessCount === 1 ? "" : "s"} on
+                          this page {staleBusinessCount === 1 ? "was" : "were"} checked against
+                          an older L&amp;I index. Run “Find businesses for owners” again to
+                          refresh.
+                        </div>
                       )}
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -1124,7 +1795,7 @@ export default function OwnerDataExplorer({ onOpenLead }) {
                     <>
                       <div className="overflow-x-auto">
                         <table
-                          className="w-full min-w-[900px] text-left"
+                          className="w-full min-w-[1120px] text-left"
                           data-testid="owner-data-table"
                         >
                           <thead className="border-b bg-muted/30">

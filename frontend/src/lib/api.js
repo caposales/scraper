@@ -130,6 +130,37 @@ export const deleteOwnerDataset = async (datasetId) => {
   return res.data;
 };
 
+/** Washington L&I business-affiliation registry status and local sync. */
+export const getBusinessRegistryStatus = async (options = {}) => {
+  const res = await axios.get(`${API}/business-registry/status`, options);
+  return res.data;
+};
+
+export const syncBusinessRegistry = async (options = {}) => {
+  const res = await axios.post(`${API}/business-registry/sync`, {}, options);
+  return res.data;
+};
+
+/** Match one imported owner dataset against the active L&I index. */
+export const lookupOwnerBusinesses = async (datasetId, options = {}) => {
+  const res = await axios.post(
+    `${API}/owner-data/business-lookup`,
+    { dataset_id: datasetId },
+    options
+  );
+  return res.data;
+};
+
+/** Match up to 500 ad-hoc people (for example pasted cross-check rows). */
+export const lookupBusinessAffiliations = async (people, options = {}) => {
+  const res = await axios.post(
+    `${API}/business-registry/lookup`,
+    { people },
+    options
+  );
+  return res.data;
+};
+
 export const formatDateTime = (value) => {
   if (!value) return "";
   const date = new Date(value);
@@ -241,6 +272,8 @@ export const auditActionTone = (action = "") => {
   if (action.startsWith("email.") || action.includes("opt")) return "rose";
   if (action.startsWith("job.deleted")) return "rose";
   if (action.startsWith("owner_data.")) return "sky";
+  if (action.startsWith("business_registry.")) return "emerald";
+  if (action.startsWith("lookup.")) return "teal";
   return "slate";
 };
 
@@ -277,6 +310,9 @@ export const AUDIT_ACTION_FILTER_OPTIONS = [
   { value: "lookup.cross_checked", label: "Cross-check lookup run" },
   { value: "owner_data.imported", label: "Owner dataset imported" },
   { value: "owner_data.deleted", label: "Owner dataset deleted" },
+  { value: "owner_data.business_lookup", label: "Owner dataset business lookup" },
+  { value: "business_registry.synced", label: "Business registry synced" },
+  { value: "lookup.business_affiliations", label: "Business affiliation lookup" },
   { value: "email.sent", label: "Email sent" },
   { value: "email.bounced", label: "Email bounced" },
   { value: "email.complained", label: "Email complained" },

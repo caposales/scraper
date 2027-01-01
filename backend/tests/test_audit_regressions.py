@@ -70,20 +70,27 @@ def _matches_value(actual, expected):
             if bool(expected["$exists"]) != exists:
                 return False
         lookup = None if actual is MISSING else actual
+        actual_is_list = isinstance(lookup, list)
+
+        def _contains(options):
+            if actual_is_list:
+                return any(item in options for item in lookup)
+            return lookup in options
+
         if "$in" in expected:
             options = [None if item is None else item for item in expected["$in"]]
-            if lookup not in options:
+            if not _contains(options):
                 return False
         if "$nin" in expected:
             options = [None if item is None else item for item in expected["$nin"]]
-            if lookup in options:
+            if _contains(options):
                 return False
         if "$ne" in expected:
             requested = expected["$ne"]
             if requested is None:
                 if lookup is None:
                     return False
-            elif lookup == requested:
+            elif (requested in lookup) if actual_is_list else (lookup == requested):
                 return False
         for operator, comparator in (
             ("$lt", lambda a, b: a < b),
@@ -102,6 +109,8 @@ def _matches_value(actual, expected):
         return True
     if expected is None:
         return actual is MISSING or actual is None
+    if isinstance(actual, list):
+        return expected in actual
     return actual is not MISSING and actual == expected
 
 

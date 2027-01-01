@@ -60,6 +60,9 @@ Lookup workspace.
 - Paste leads, CSV rows, or owner contacts and match them against stored leads.
 - Deterministic matching signals with scores, confidence, and evidence.
 - Clustering of inputs and leads that share identifiers across jobs.
+- Optional lookup of registered Washington L&I contractor affiliations for
+  clearly identified people in the parsed inputs; this is a separate opt-in
+  action and does not change the lead cross-check results.
 - Read-only operation with an audit event summarizing the run.
 
 ### Owner & Business Lookup
@@ -73,8 +76,12 @@ Lookup workspace.
   demographic columns are ignored.
 - Cross-reference records with stored LeadHunter leads by phone, email, owner
   name, business/LLC name, and owner name + address.
-- Per-record manual lookup links for the WA Secretary of State business registry
-  and web search.
+- Sync a local index from official Washington L&I contractor-license open data
+  and match owner names to registered business affiliations, with confidence
+  scores, corroborating details, and “not proof of ownership” wording.
+- Filter, sort, and summarize records by L&I lookup status; per-record manual
+  lookup links open the WA Department of Revenue business lookup, the WA
+  Secretary of State advanced business search, and web search.
 - A workspace-level UI that is available even with no job selected; the global
   **Cross-check a list** dialog is available there too.
 
@@ -216,6 +223,7 @@ your process manager. Only variable names and safe sample values are shown.
 | `LEADHUNTER_OWNER_CONCURRENCY` | No | `6` | Maximum concurrent owner investigations. Minimum 1. |
 | `LEADHUNTER_OWNER_FETCH_TIMEOUT` | No | `7` | Per-fetch timeout in seconds for website owner discovery. |
 | `LEADHUNTER_OWNER_LEAD_TIMEOUT` | No | `25` | Per-lead timeout in seconds for the owner investigation step. |
+| `WA_OPEN_DATA_APP_TOKEN` | No | `""` | Optional Socrata app token for the WA open-data business-registry sync. It raises Socrata rate limits; the sync works without it. Read at import time. |
 
 Notes:
 
@@ -227,6 +235,9 @@ Notes:
   URL in Resend and put the signing secret in `RESEND_WEBHOOK_SECRET`.
 - `GOOGLE_PLACES_KEY` and `REVIEW_PROVIDER_URL` are read at import time; restart
   the backend after changing them.
+- The WA L&I registry sync only needs outbound HTTPS access to `data.wa.gov`.
+  `WA_OPEN_DATA_APP_TOKEN` is optional. Do not commit a token to `.env` or source
+  files; supply it through the process environment.
 
 ### Frontend
 
@@ -266,6 +277,10 @@ Routes added for review, operations, outreach safety, and lookup:
 | `POST` | `/owner-data/import` | Import .xlsx/.csv owner records (`filename` and optional `name` query params; raw file body) |
 | `GET` | `/owner-data/records` | Search/filter owner records and compute LeadHunter cross-matches |
 | `DELETE` | `/owner-data/datasets/{dataset_id}` | Delete an imported owner dataset and its records |
+| `GET` | `/business-registry/status` | L&I registry availability, sync progress, counts, and source attribution |
+| `POST` | `/business-registry/sync` | Start a background rebuild of the local L&I affiliation index (202; 409 when a sync is running) |
+| `POST` | `/owner-data/business-lookup` | Check all named records in one imported dataset against the active L&I index and persist the results |
+| `POST` | `/business-registry/lookup` | Ad-hoc lookup of up to 500 people against the active L&I index; does not persist results |
 | `GET` | `/config` | Feature/configuration flags used by the UI |
 
 Core routes for scraping, jobs, leads, schedules, tracking, and email remain
@@ -1025,6 +1040,16 @@ Each item in `leads` and `matches` is a whitelisted lead summary:
     matched leads, and per-lead owner details,
   - review unmatched inputs and expand parsed input rows,
   - see the input format hint and clear the form.
+- After a cross-check result is shown, the dialog also offers an optional
+  **Look up registered businesses for people** action. It sends parsed inputs
+  whose owner name is explicitly a person (or whose `name` has a conservative
+  2–5-token person shape and no business-entity or service terms) to the L&I
+  affiliation lookup. Business-only rows and rows without a usable person name
+  are skipped rather than guessed at. This action is separate from the lead
+  cross-check; it is not run automatically, and each person's matches are
+  shown under that input with the same confidence, corroboration, source, and
+  “not proof of ownership” wording as the Owner & Business Lookup workspace.
+  Manual WA DOR and WA SOS advanced-search links are shown beside it.
 - The current-job scope option is only offered when a job is open. Results are
   read-only; the dialog does not modify leads.
 - Runs can be reviewed in **Audit** with action `lookup.cross_checked`
@@ -1114,17 +1139,30 @@ explains that this information is not present rather than fabricating it.
   matching; phone strips non-digits and requires the digits to occur in the
   stored 10-digit phone key.
 - **LeadHunter match** filters by `all`, `matched`, or `unmatched`.
+- **Registered businesses (L&I)** filters by `all`, `matched`, `corroborated`
+  (medium/high confidence), `unmatched` (checked with no index match), or
+  `unchecked` (not yet checked or no usable person name). The filter applies
+  after the LeadHunter cross-reference and uses the persisted lookup results,
+  not a fresh network call.
 - Sort by source order, name, city, or ZIP. Results are paginated server-side
-  with the page count and total record/match counts shown above the table.
+  with the page count and total record/match counts shown above the table. A
+  second summary line reports L&I counts: checked, with registered
+  affiliations (corroborated and name-only), no index match, and not checked.
 - Verified source data is never modified by searching. Searches do not write
   audit events; imports and deletions do (see below).
 
-Rows show Owner, Phone, Address, County, LeadHunter matches, a **WA SOS**
-registry link, and a **Details** expander. Email, business/LLC, and
-business/registration columns appear only when the dataset actually has those
-fields. Expanding a row shows the remaining fields, a manual-records lookup
-section, and full match evidence. The table scrolls horizontally on narrow
-screens (the side-browser panel).
+Rows show Owner, Phone, Address, County, LeadHunter matches, **Registered
+businesses** (the L&I result), **Manual lookup** links to the WA DOR business
+lookup and WA SOS advanced business search, and a **Details** expander. Email,
+business/LLC, and business/registration columns appear only when the dataset
+actually has those fields. The business cell says **Not checked**, **No L&I
+match** (with a caveat title), or shows an affiliation badge with corroborated
+and name-only counts; records checked against an older index generation are
+marked **Older index**. Expanding a row shows the remaining fields, full
+LeadHunter match evidence, and a **Registered businesses (WA L&I)** section
+with unchecked/no-match wording, affiliation cards, scope caveats, truncation
+notes when more than 10 matches exist, and the check timestamp. The table
+scrolls horizontally on narrow screens (the side-browser panel).
 
 ### LeadHunter cross-reference
 
@@ -1160,6 +1198,141 @@ notes, `_id`, and other unapproved fields are never included. Because
 owner-name-only matches are medium confidence, treat them as candidates to
 verify, not proof of identity.
 
+### Registered business affiliations (WA L&I)
+
+The business lookup is an optional, local-first check of registered
+affiliations in official Washington State Department of Labor & Industries
+(L&I) contractor-license open data. It is **not** a full business-ownership
+registry, and it never calls the WA Department of Revenue (DOR) or Secretary of
+State (SOS) systems.
+
+#### Official source and scope
+
+Two public Socrata datasets on `data.wa.gov` are used:
+
+| Dataset | ID | Contents |
+| --- | --- | --- |
+| L&I Contractor License Data - General | `m8qx-ubtq` | Contractor license, business name, UBI, license type/status, business address/phone, and primary principal |
+| L&I Contractor License - Principal Data | `4xk5-x9j6` | Principals associated with registered contractors, with principal start/end dates |
+
+Source attribution is **Washington State Department of Labor & Industries**.
+The data is published under the Open Data Commons Public Domain Dedication and
+License (PDDL):
+<https://opendatacommons.org/licenses/pddl/1-0/>. Dataset pages:
+<https://data.wa.gov/d/m8qx-ubtq> and
+<https://data.wa.gov/d/4xk5-x9j6>. The UI's registry panel shows the attribution,
+license, dataset links, and coverage note.
+
+Coverage is limited to **Washington licensed contractors** and their registered
+principals as published in these files. Many businesses, out-of-state
+entities, inactive affiliations, and people with no contractor license will not
+appear. Results are reported as **registered affiliations**, not proof of
+ownership, control, or current operation. A missing match means only “no match
+in the L&I contractor index”; it is not proof that the person owns no
+business. Use the manual DOR and SOS searches below for broader coverage and
+verify ownership through official records.
+
+#### Syncing the local index
+
+- `GET /api/business-registry/status` reports readiness, sync status/progress,
+  counts, last-sync/source-updated timestamps, and safe source metadata, even
+  before the first sync.
+- `POST /api/business-registry/sync` starts a full background rebuild and
+  returns 202 with the generation and status. A sync already in progress
+  returns 409. The UI disables lookup while a sync is running and polls status
+  until it finishes.
+- The sync fetches both datasets from `data.wa.gov` over outbound HTTPS in
+  pages, joins principals to license rows, normalizes names/addresses/phones,
+  and writes a new index generation with per-dataset progress counts. Network
+  access is required only during sync; matching uses the local index.
+- On success the new generation becomes active, old-generation affiliation
+  documents are removed (best effort), and audit action
+  `business_registry.synced` records counts, generation, and source timestamp
+  only. If a refresh fails, the previously active generation remains usable
+  for matching and the UI reports **Ready · refresh failed**; an initial sync
+  failure shows **Sync failed** with no ready index.
+- If the backend restarts during a sync, startup clears the stale running
+  marker so the UI is not stuck and a new sync can be started. The last
+  activated generation remains readable.
+- `WA_OPEN_DATA_APP_TOKEN` is optional; it only supplies a Socrata app token to
+  raise rate limits. Sync works without it. The registry refresh never calls
+  DOR or SOS.
+
+#### Matching, scores, and confidence
+
+A person matches an affiliation only when a normalized owner-name key matches
+the registered principal's name key. Names are order, middle-initial, and
+suffix tolerant; reversed `LAST, FIRST MIDDLE` source names are normalized
+before keying. There is no edit-distance or nickname fuzzy matching.
+
+| Signal | Points |
+| --- | --- |
+| Name-key match (required) | 60 |
+| Exact normalized 10-digit phone | +35 |
+| Street address match | +40 |
+| Business-name key match (person's supplied business name) | +30 |
+| Same five-digit ZIP | +20 |
+| Same city | +15 |
+
+Scores are capped at 100. Confidence is **high** at 90+, **medium** at 75–89,
+and **low** at 60–74. Only medium/high affiliations are counted as
+**corroborated**; low-confidence matches are name-only. Every result carries
+its score, confidence, matched signals, readable reasons, and source dataset
+links so the user can judge it. Each person returns at most 10 affiliations in
+deterministic order (corroborated first, then active relationships, then
+highest score, most recent principal start date, and a name/key tie-break),
+while exact totals and truncation flags are reported.
+
+Affiliation rows are deduplicated by normalized UBI first, then license number,
+then normalized business name + address. Merged results combine roles,
+licenses, license types/statuses, business type, sources, and principal dates;
+active status is preferred. A card shows business name, active/inactive state,
+roles, confidence and corroboration, UBI, licenses/statuses, principal dates,
+address/phone, and source links.
+
+#### Checking imported datasets and pasted lists
+
+- In the Owner & Business Lookup workspace, select a dataset and click **Find
+  businesses for owners** (enabled only when the L&I index is ready). The
+  backend checks every record with a usable owner name in that dataset, up to
+  the 50,000-record import cap, and upserts one result document per checked
+  record. Records with blank or unmatchable names are left unchecked; stale
+  affiliation documents for records that no longer have usable names are
+  removed. The request is
+  `POST /api/owner-data/business-lookup` with `{"dataset_id": "..."}`.
+- Results are stored in `owner_business_affiliations` with `dataset_id`,
+  `record_id`, `registry_generation`, `checked_at`, `checked`, and the public
+  match fields. They do not change `owner_records`. Re-running the lookup
+  against a newer generation updates the stored results; existing results
+  whose generation differs from the active one are shown as **Older index**
+  (stale) with a prompt to run the lookup again, so an index refresh never
+  silently rewrites prior evidence.
+- `GET /api/owner-data/records` accepts `business_match=all|matched|corroborated|unmatched|unchecked`
+  in addition to the existing filters. Its response attaches per-record
+  business fields (check state, counts, affiliations up to 10, truncation and
+  stale markers), summary business counts, and top-level `business_registry`
+  readiness/source metadata. A blank-name record is `unchecked`; a checked
+  record with no index match is `unmatched` and is not described as having no
+  business.
+- The **Cross-check a list** dialog offers an opt-in **Look up registered
+  businesses for people** action after a cross-check. It sends up to 500
+  parsed person candidates to `POST /api/business-registry/lookup` and shows
+  results per input without persisting them. Only explicit person names or
+  conservatively person-shaped 2–5-token names without digits, URLs, `&`,
+  business-entity words, or service/business terms are considered; business
+  rows are skipped. The action is not performed unless the user clicks it and
+  does not affect the lead cross-check result.
+- `POST /api/business-registry/lookup` accepts 1–500 people and requires the
+  synced local index (409 when not synced or while a sync is running). Each
+  person may supply name, business name, phone, email, address, city, state,
+  and ZIP; field lengths are validated. Results report `checked`, `matched`,
+  `corroborated`, `name_only`, and exact `total` counts plus `affiliations`
+  and per-affiliation matched signals/reasons, with a summary and source
+  metadata. It is read-only and never persists affiliations.
+- Both lookup actions record audits with counts and registry generation only:
+  `owner_data.business_lookup` and `lookup.business_affiliations`. No names,
+  phones, addresses, or other contact values are put in audit details.
+
 ### Import, storage, and lifecycle
 
 - Upload uses a raw-body request instead of multipart form data, so the backend
@@ -1183,26 +1356,51 @@ verify, not proof of identity.
 - Imports write audit action `owner_data.imported`; deleting writes
   `owner_data.deleted`. Events contain counts and filenames/dataset names, not
   imported contact values. Both actions are available in the Audit filters.
+  Business lookup writes `owner_data.business_lookup`,
+  `lookup.business_affiliations`, and (for a successful index rebuild)
+  `business_registry.synced`; these events contain counts, generations, and
+  timestamps only, never contact values.
 - `DELETE /api/owner-data/datasets/{dataset_id}` removes the dataset metadata
-  and all of its owner records. The UI exposes **Remove dataset** with an inline
-  confirmation.
+  and all of its owner records, plus its persisted `owner_business_affiliations`
+  documents (reported as `business_affiliations_deleted`). The UI exposes
+  **Remove dataset** with an inline confirmation. Removing a dataset never
+  removes the shared L&I index or other datasets' lookup results.
 - `GET /api/owner-data/records` accepts `dataset_id`, `q`, `name`, `phone`,
   `email`, `business`, `registration`, `address`, `city`, `state`, `zip`,
-  `county`, `match` (`all|matched|unmatched`), `sort`
+  `county`, `match` (`all|matched|unmatched`), `business_match`
+  (`all|matched|corroborated|unmatched|unchecked`), `sort`
   (`source|name|city|zip`), `page`, and `per_page`. Omitting `dataset_id`
   searches across all imported datasets. The response includes whitelisted
   items, pagination metadata, dataset metadata, and a summary with total,
-  matched/unmatched, and filtered counts.
+  matched/unmatched, filtered, and L&I check/result counts; each item includes
+  its persisted business fields and top-level `business_registry` describes
+  index readiness/source.
+- Storage for the business feature is separate from `owner_records`:
+  `business_registry_state` (one registry state document with active
+  generation, sync progress, counts, and timestamps),
+  `business_registry_affiliations` (the synced local L&I index generation),
+  and `owner_business_affiliations` (one persisted result per checked owner
+  record, with dataset id, record id, generation, and checked timestamp).
+  Startup creates best-effort uniqueness/supporting indexes (including unique
+  owner result `record_id` and dataset/state ids, plus generation and
+  name-key/UBI lookup indexes). The index itself is shared across all datasets
+  and the ad-hoc lookup path; ad-hoc lookup results are not persisted.
 - Request validation errors are 400/404; oversized uploads are 413; storage
-  failures are 500.
+  failures are 500. A lookup against an unavailable/running L&I index returns
+  409; a missing dataset returns 404; blank `dataset_id` or over-limit lookups
+  return 400.
 
 ### Manual registry lookup and missing columns
 
 - The data file is not treated as an LLC registry. Each record links to the
-  Washington Secretary of State Corporations and Charities System business
-  search (`https://ccfs.sos.wa.gov/#/BusinessSearch`) and to a web search for
-  the owner/business. These are plain external links opened by the user; the
-  app never calls a registry or search engine automatically from this screen.
+  Washington Department of Revenue business lookup
+  (`https://secure.dor.wa.gov/gteunauth/?Link=Lookup`), the Washington
+  Secretary of State advanced business search
+  (`https://ccfs.sos.wa.gov/#/AdvancedSearch`), and a web search for the
+  owner/business. These are plain external links opened by the user; the app
+  never calls DOR, SOS, or a search engine automatically from this screen.
+  DOR may require browser cookies/interactive verification and SOS is an
+  interactive entity search; neither offers an automated lookup used here.
 - The backend's existing owner investigation still reports WA SOS and WA DOR as
   requiring manual/browser verification, so those registries are not scraped
   automatically. If a source spreadsheet includes real emails, LLC names,
@@ -1212,6 +1410,12 @@ verify, not proof of identity.
   invented.
 - Email discovery is not part of the owner import. A future spreadsheet with an
   `email` column is searchable immediately.
+- The automated business lookup is different from these manual links: it uses
+  only the local, synced WA L&I contractor-license index described above and
+  never DOR or SOS. The registry panel also links both manual registries for
+  broader coverage. A blank business/registration column in an imported file
+  is not filled from the L&I lookup; lookup results appear in their own
+  `owner_business_affiliations` section with source attribution.
 
 ### UI outline and test hooks
 
@@ -1223,16 +1427,44 @@ verify, not proof of identity.
   `owner-import-error`; dataset controls `owner-dataset-select`,
   `owner-data-refresh-btn`, `owner-dataset-remove-btn`; missing-fields note
   `owner-missing-fields-note`.
+- L&I registry panel: `business-registry-panel`, `business-registry-status`,
+  `business-registry-refresh-status-btn`, `business-registry-sync-btn`,
+  `business-registry-progress`, `business-registry-error`, and
+  `business-registry-manual-links`; dataset lookup button
+  `owner-business-lookup-btn`, sync hint `owner-business-sync-hint`.
 - Filters: `owner-data-search`, `owner-filter-<field>` for `name`, `phone`,
   `email`, `business`, `registration`, `address`, `city`, `zip`, `county`;
-  `owner-filter-match`, `owner-filter-apply`, `owner-filter-clear`.
+  `owner-filter-match`, `owner-filter-business-match`, `owner-filter-apply`,
+  `owner-filter-clear`.
 - Results: `owner-results-summary`, `owner-sort-select`, `owner-per-page-select`,
   `owner-data-table`, `owner-row-<record_id>`, `owner-row-toggle-<record_id>`,
   `owner-row-detail-<record_id>`, `owner-registry-link-<record_id>`,
   `owner-prev-page`, `owner-next-page`, `owner-records-empty`,
   `owner-records-error`, `owner-records-loading`.
+- Business results: `owner-business-summary`, `owner-business-stale-notice`,
+  `owner-business-unchecked-<record_id>`, `owner-business-none-<record_id>`,
+  `owner-business-<record_id>`, `owner-business-badge-<record_id>`,
+  `owner-business-stale-<record_id>`, `owner-business-detail-<record_id>`,
+  `owner-business-detail-unchecked-<record_id>`,
+  `owner-business-detail-none-<record_id>`,
+  `owner-business-stale-detail-<record_id>`, and manual links
+  `owner-dor-link-<record_id>`, `owner-dor-detail-link-<record_id>`,
+  `owner-registry-detail-link-<record_id>`.
 - Match cards: `owner-match-<record_id>-<lead_id>` and
   `owner-match-open-<record_id>-<lead_id>`.
+- Cross-check business lookup: `cross-check-business-section`,
+  `cross-check-business-status-btn`, `cross-check-business-lookup-btn`,
+  `cross-check-business-eligible`,
+  `cross-check-business-registry-loading`,
+  `cross-check-business-registry-error`,
+  `cross-check-business-registry-unavailable`, `cross-check-business-error`,
+  `cross-check-business-results`, `cross-check-business-summary`,
+  `cross-check-business-person-<index>`,
+  `cross-check-business-unchecked-<index>`, `cross-check-business-none-<index>`,
+  and `cross-check-business-manual-links`. Affiliation cards use
+  `cross-check-affiliation-<input_index>-<affiliation_index>`; the shared
+  list also renders `<prefix>-list` and `<prefix>-<index>`, with prefix
+  `owner-business-affiliation-<record_id>` in the owner detail section.
 
 ### Limitations
 
@@ -1247,7 +1479,14 @@ verify, not proof of identity.
 - Matching is deterministic and conservative; it is not a people-search engine
   and does not do fuzzy edit-distance matching, credit/income filtering, or
   automated email discovery.
-- WA SOS business lookup requires manual interaction and is not automated.
+- Automated business lookup uses only the WA L&I contractor-license open-data
+  index. It does not cover every WA business, does not prove ownership or
+  current control, and may miss people with no contractor license. It needs
+  network access only when syncing the local index; checking an imported
+  dataset or pasted list is local and deterministic.
+- WA DOR business lookup and WA SOS advanced business search require manual
+  interaction and are not automated, scraped, or CAPTCHA-bypassed. Their
+  links are offered for verification and broader coverage.
 - Owner data is held in MongoDB without encryption or authentication at the app
   layer, like the rest of LeadHunter. Use it only in a trusted environment, and
   delete datasets when they are no longer needed.
@@ -1256,8 +1495,11 @@ verify, not proof of identity.
 
 ## Testing
 
-The backend includes unit/regression tests that use in-memory fakes for
-MongoDB; they do not require a running database or external services.
+The backend suite uses in-memory fakes for MongoDB and does not require a
+running database or external services. The root `tests/` suite connects to a
+local MongoDB at `MONGO_URL` (default `mongodb://127.0.0.1:27017`); if MongoDB
+is unavailable those modules skip and pytest exits non-zero, so start MongoDB
+before treating the root suite as passed.
 
 From the repository root, with the backend dependencies installed:
 
@@ -1277,12 +1519,13 @@ PYTHONPATH=. LEADHUNTER_DISABLE_ERROR_LOG=1 python -m pytest tests -q
 
 At the time of writing:
 
-- `backend/tests`: **242 passed** (4 FastAPI `on_event` deprecation warnings).
+- `backend/tests`: **255 passed** (4 FastAPI `on_event` deprecation warnings).
 - `backend/tests/test_cross_check.py`: **96 passed**.
 - `backend/tests/test_owner_data.py`: **22 passed**.
+- `backend/tests/test_business_registry.py`: **13 passed**.
 - Root `tests/`: **13 passed** (5 Starlette/anyio deprecation warnings).
 - Frontend production build (`CI=false npm run build`): compiled successfully
-  (main JS 218.98 kB gzip, CSS 12.47 kB gzip).
+  (main JS 227.28 kB gzip, CSS 12.58 kB gzip).
 
 The cross-check tests cover parsing (CSV/TSV/pipe/semicolon, headers,
 freeform, structured rows, validation limits), matching signals and weights,
@@ -1293,10 +1536,17 @@ privacy boundary (sensitive columns are never stored or returned), all search
 filters and sort modes, phone/email/name/address/business matching signals,
 legacy and co-owner matching, match caps, pagination/clamping, import cleanup,
 dataset deletion, validation errors, upload-size limits, route registration,
-and audit events. The review/ops/outreach tests cover owner review actions and
-queue logic, duplicate detection and merge behavior, CSV export, cancel/retry,
-audit, suppression and send blocks, webhook handling, tokens, unsubscribe,
-provider sync, and edge cases.
+and audit events. The business-registry tests cover Socrata URL/metadata/fetch
+helpers, principal joins, reversed last-name-first matching, scoring weights
+and confidence, deduplication, deterministic ordering and caps, public-field
+whitelisting, paginated sync with generation activation and audit, failed
+refresh preserving the old index, interrupted-sync recovery, persistence and
+business filters/stale markers/reruns, missing-name cleanup, dataset deletion,
+audit details without contact PII, 409/cap/validation cases, and missing
+dataset/record-cap handling. The review/ops/outreach tests cover owner review
+actions and queue logic, duplicate detection and merge behavior, CSV export,
+cancel/retry, audit, suppression and send blocks, webhook handling, tokens,
+unsubscribe, provider sync, and edge cases.
 
 ---
 
@@ -1315,10 +1565,23 @@ provider sync, and edge cases.
   remaining contact data is still sensitive. Delete datasets when no longer
   needed. The sample consumer workbook is a test file, not an authoritative
   source of business ownership.
-- **Manual registry links.** WA SOS and web-search links open externally and are
-  never queried automatically by this feature. WA SOS may require interactive
-  verification. Verify business ownership through official records before
-  relying on it; a name-only cross-match is a candidate, not proof.
+- **WA L&I registry data and sync.** The local index is built only from the
+  official WA L&I contractor-license open data on `data.wa.gov` (General
+  `m8qx-ubtq` and Principal `4xk5-x9j6`), attributed to the Washington State
+  Department of Labor & Industries and published under PDDL. Syncing requires
+  outbound HTTPS access to `data.wa.gov`; matching and lookups are local.
+  `business_registry_affiliations` stores public registered-business data
+  (principal/business names, addresses, phones, UBI, licenses), and
+  `owner_business_affiliations` stores per-record match results and generation.
+  Treat these records as sensitive business/contact data and protect the local
+  database accordingly. A token is optional and must be supplied through the
+  environment, never committed.
+- **Manual registry links.** WA DOR and WA SOS links and web-search links open
+  externally and are never queried automatically by this feature. DOR may
+  require browser cookies/interactive verification, and SOS is an interactive
+  business search; neither is scraped or CAPTCHA-bypassed. Verify business
+  ownership through official records before relying on it; a name-only match
+  is a candidate, not proof that the person owns or controls the business.
 - **Resend compliance.** Configure a verified sending domain, a real
   `OUTREACH_REPLY_TO`, `PUBLIC_BASE_URL`, and a webhook secret before sending
   real campaigns. The Resend sandbox sender (`onboarding@resend.dev`) is for
@@ -1336,11 +1599,16 @@ provider sync, and edge cases.
 - **Known limitations.** Real Resend delivery, Svix webhook delivery, Google
   Places, and custom review providers are not exercised by the automated test
   suite; it uses fakes, and the owner-data tests use synthetic fixtures rather
-  than the sample workbook. No rate limiting or per-user audit actor identity is
-  implemented. Cross-check runs in-process over the scoped lead collection and
-  is bounded by the request limits above. Owner matching loads the selected
-  dataset and stored leads in process; datasets are capped at 50,000 records at
-  import. Error logging and scheduler behavior depend on the deployment
-  environment.
+  than the sample workbook. Automated tests also do not call Socrata or DOR/SOS;
+  the registry sync tests use local fixtures and the live sync depends on
+  `data.wa.gov` availability and rate limits. Automated affiliations cover only
+  WA licensed contractors and registered principals, not all Washington
+  businesses. No rate limiting or per-user audit actor identity is implemented.
+  Cross-check runs in-process over the scoped lead collection and is bounded by
+  the request limits above. Owner matching loads the selected dataset and
+  stored leads in process; datasets are capped at 50,000 records at import,
+  dataset-wide business lookup checks that same cap, and ad-hoc person lookup is
+  capped at 500 people. Error logging and scheduler behavior depend on the
+  deployment environment.
 - **Configuration changes** to environment variables are read at backend
   startup; restart `uvicorn` after editing `backend/.env`.

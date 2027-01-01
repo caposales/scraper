@@ -908,6 +908,12 @@ def test_list_search_match_paginate_and_delete_via_endpoints():
             "filtered": 3,
             "filtered_matched": 2,
             "filtered_unmatched": 1,
+            "business_checked": 0,
+            "business_matched": 0,
+            "business_corroborated": 0,
+            "business_name_only": 0,
+            "business_unmatched": 0,
+            "business_unchecked": 3,
         }
         assert response["total"] == 3
         assert response["total_pages"] == 2
